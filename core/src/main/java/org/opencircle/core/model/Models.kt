@@ -1,0 +1,229 @@
+package org.opencircle.core.model
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+data class UserAccount(
+    val id: String,
+    val firstName: String,
+    val lastName: String,
+    val email: String,
+    val avatarUrl: String? = null,
+    val isSimulated: Boolean = false
+) {
+    val displayName: String get() = "$firstName $lastName".trim().ifEmpty { email }
+}
+
+@Serializable
+data class Circle(
+    val id: String,
+    val name: String,
+    val memberCount: Int = 0,
+    val colorHex: String = "#0F766E",
+    val isSimulated: Boolean = false
+)
+
+@Serializable
+data class MemberLocation(
+    val latitude: Double,
+    val longitude: Double,
+    val accuracyMeters: Float = 0f,
+    val speedMetersPerSecond: Float = 0f,
+    val addressLine: String? = null,
+    val placeName: String? = null,
+    val isDriving: Boolean = false,
+    val isInTransit: Boolean = false,
+    val sinceTimestampMillis: Long = 0L,
+    val timestampMillis: Long = 0L
+) {
+    val speedKmh: Float get() = (speedMetersPerSecond * 3.6f).coerceAtLeast(0f)
+}
+
+@Serializable
+data class CircleMember(
+    val id: String,
+    val circleId: String,
+    val firstName: String,
+    val lastName: String,
+    val avatarColorHex: String = "#0F766E",
+    val avatarUrl: String? = null,
+    val batteryPercent: Int? = null,
+    val isCharging: Boolean = false,
+    val isWifiConnected: Boolean = false,
+    val locationSharingEnabled: Boolean = true,
+    val isAdmin: Boolean = false,
+    val deviceDescription: String? = null,
+    val location: MemberLocation? = null,
+    val lastUpdatedMillis: Long = 0L,
+    val isSimulated: Boolean = false
+) {
+    val displayName: String get() = "$firstName $lastName".trim()
+    val initials: String
+        get() = listOfNotNull(firstName.firstOrNull(), lastName.firstOrNull())
+            .joinToString("")
+            .uppercase()
+            .ifEmpty { "?" }
+}
+
+@Serializable
+data class Place(
+    val id: String,
+    val circleId: String,
+    val name: String,
+    val latitude: Double,
+    val longitude: Double,
+    val radiusMeters: Double = 150.0,
+    val address: String? = null,
+    val isLocalOnly: Boolean = false,
+    val notifyOnArrival: Boolean = true,
+    val notifyOnDeparture: Boolean = true,
+    val iconKey: String = "place"
+)
+
+@Serializable
+data class LocationHistoryPoint(
+    val id: Long = 0,
+    val memberId: String,
+    val circleId: String,
+    val latitude: Double,
+    val longitude: Double,
+    val accuracyMeters: Float = 0f,
+    val speedMetersPerSecond: Float = 0f,
+    val batteryPercent: Int? = null,
+    val isDriving: Boolean = false,
+    val placeName: String? = null,
+    val timestampMillis: Long
+)
+
+@Serializable
+data class DrivingSummary(
+    val memberId: String,
+    val totalDistanceMeters: Double,
+    val maxSpeedKmh: Float,
+    val averageMovingSpeedKmh: Float,
+    val movingDurationMillis: Long,
+    val stationaryDurationMillis: Long,
+    val tripSegments: Int,
+    val pointCount: Int,
+    val mostVisitedPlace: String? = null
+)
+
+@Serializable
+enum class NotificationCategory {
+    PLACE_ARRIVAL,
+    PLACE_DEPARTURE,
+    LOW_BATTERY,
+    SPEED_ALERT,
+    SYNC_STATUS,
+    SYSTEM
+}
+
+@Serializable
+data class AppNotification(
+    val id: Long = 0,
+    val title: String,
+    val message: String,
+    val category: NotificationCategory,
+    val memberId: String? = null,
+    val circleId: String? = null,
+    val timestampMillis: Long,
+    val isRead: Boolean = false
+)
+
+@Serializable
+enum class ProviderMode {
+    DEMO,
+    LIFE360_TOKEN,
+    CUSTOM_ENDPOINT
+}
+
+@Serializable
+enum class ThemeMode {
+    SYSTEM,
+    LIGHT,
+    DARK
+}
+
+@Serializable
+enum class MapStyle(val label: String) {
+    OSM_STANDARD("OpenStreetMap"),
+    OSM_DARK("OpenStreetMap Dark"),
+    OSM_HUMANITARIAN("Humanitarian"),
+    OPEN_TOPO("Topographic")
+}
+
+@Serializable
+enum class DistanceUnit(val shortLabel: String) {
+    METRIC("km"),
+    IMPERIAL("mi")
+}
+
+data class AlertSettings(
+    val placeAlertsEnabled: Boolean = true,
+    val lowBatteryEnabled: Boolean = true,
+    val lowBatteryThresholdPercent: Int = 20,
+    val speedAlertEnabled: Boolean = true,
+    val speedThresholdKmh: Int = 120
+)
+
+data class DashboardConfig(
+    val showKpiRow: Boolean = true,
+    val showMemberHighlights: Boolean = true,
+    val showRecentAlerts: Boolean = true,
+    val showQuickActions: Boolean = true
+)
+
+data class UserPreferences(
+    val providerMode: ProviderMode = ProviderMode.DEMO,
+    val customBaseUrl: String = "",
+    val activeCircleId: String? = null,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val dynamicColors: Boolean = true,
+    val distanceUnit: DistanceUnit = DistanceUnit.METRIC,
+    val mapStyle: MapStyle = MapStyle.OSM_STANDARD,
+    val syncIntervalMinutes: Int = 30,
+    val localHistoryRetentionDays: Int = 0, // 0 = unlimited
+    val alertSettings: AlertSettings = AlertSettings(),
+    val dashboardConfig: DashboardConfig = DashboardConfig(),
+    val demoSimulationEnabled: Boolean = true,
+    val privacyConsentAccepted: Boolean = false,
+    val shareOwnLocation: Boolean = false,
+    val locationPublishIntervalSeconds: Int = 60
+)
+
+data class DeviceTelemetry(
+    val latitude: Double,
+    val longitude: Double,
+    val accuracyMeters: Float,
+    val altitudeMeters: Double,
+    val speedMetersPerSecond: Float,
+    val bearingDegrees: Float,
+    val batteryPercent: Int,
+    val isCharging: Boolean,
+    val isWifiConnected: Boolean,
+    val timestampMillis: Long,
+    val locationMode: String = "fore"
+)
+
+sealed interface LocationUploadStatus {
+    data object Disabled : LocationUploadStatus
+    data object WaitingForFix : LocationUploadStatus
+    data object Uploading : LocationUploadStatus
+    data class Success(
+        val uploadedAtMillis: Long,
+        val latitude: Double,
+        val longitude: Double
+    ) : LocationUploadStatus
+    data class Failed(
+        val code: String,
+        val message: String,
+        val attemptedAtMillis: Long
+    ) : LocationUploadStatus
+}
+
+sealed interface SyncStatus {
+    data object Idle : SyncStatus
+    data object Syncing : SyncStatus
+    data class Success(val syncedAtMillis: Long, val isSimulated: Boolean, val memberCount: Int) : SyncStatus
+    data class Failed(val message: String, val code: String, val attemptedAtMillis: Long) : SyncStatus
+}

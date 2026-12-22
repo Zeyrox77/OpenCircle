@@ -1,0 +1,462 @@
+package org.opencircle.location.sync
+
+import android.appwidget.AppWidgetManager
+import android.content.Context
+import android.content.Intent
+import androidx.hilt.work.HiltWorker
+import androidx.room.withTransaction
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import dagger.assisted.Assisted
+import dagger.assisted.AssistedInject
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.opencircle.adapter.ProviderRouter
+import org.opencircle.core.geo.GeoMath
+import org.opencircle.core.model.AppNotification
+import org.opencircle.core.model.CircleMember
+import org.opencircle.core.model.DeviceTelemetry
+import org.opencircle.core.model.LocationHistoryPoint
+import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.NotificationCategory
+import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.SyncStatus
+import org.opencircle.core.result.AppError
+import org.opencircle.core.result.AppResult
+import org.opencircle.location.device.DeviceTelemetryProvider
+import org.opencircle.location.geofence.GeofenceTransition
+import org.opencircle.location.geofence.LocalGeofenceEngine
+import org.opencircle.notifications.AlertDispatcher
+import org.opencircle.storage.db.CircleDao
+import org.opencircle.storage.db.LocationHistoryDao
+import org.opencircle.storage.db.MemberDao
+import org.opencircle.storage.db.NotificationDao
+import org.opencircle.storage.db.OpenCircleDatabase
+import org.opencircle.storage.db.PlaceDao
+import org.opencircle.storage.db.toDomain
+import org.opencircle.storage.db.toEntity
+import org.opencircle.storage.prefs.UserPreferencesRepository
+import java.util.concurrent.TimeUnit
+import javax.inject.Inject
+import javax.inject.Singleton
+
+@Singleton
+class CircleSyncCoordinator @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val database: OpenCircleDatabase,
+    private val providerRouter: ProviderRouter,
+    private val telemetryProvider: DeviceTelemetryProvider,
+    private val circleDao: CircleDao,
+    private val memberDao: MemberDao,
+    private val placeDao: PlaceDao,
+    private val historyDao: LocationHistoryDao,
+    private val notificationDao: NotificationDao,
+    private val preferencesRepository: UserPreferencesRepository,
+    private val alertDispatcher: AlertDispatcher
+) {
+    private val mutex = Mutex()
+    private val geofenceEngine = LocalGeofenceEngine()
+    private val _syncStatus = MutableStateFlow<SyncStatus>(SyncStatus.Idle)
+    val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
+
+    private val _locationUploadStatus = MutableStateFlow<LocationUploadStatus>(LocationUploadStatus.Disabled)
+    val locationUploadStatus: StateFlow<LocationUploadStatus> = _locationUploadStatus.asStateFlow()
+
+    @Volatile
+    private var lastSuccessfulSyncMillis: Long = 0L
+
+    suspend fun syncIfStale(maxAgeMillis: Long = 20_000L): SyncStatus {
+        val age = System.currentTimeMillis() - lastSuccessfulSyncMillis
+        val current = _syncStatus.value
+        if (lastSuccessfulSyncMillis > 0L && age < maxAgeMillis && current is SyncStatus.Success) {
+            return current
+        }
+        return syncAll(postSystemNotifications = false)
+    }
+
+    suspend fun syncAll(postSystemNotifications: Boolean = true): SyncStatus = mutex.withLock {
+        _syncStatus.value = SyncStatus.Syncing
+        val now = System.currentTimeMillis()
+        val prefs = preferencesRepository.current()
+
+        database.withTransaction {
+            if (prefs.providerMode == ProviderMode.DEMO) {
+                circleDao.deleteBySimulated(false)
+                memberDao.deleteBySimulated(false)
+            } else {
+                circleDao.deleteBySimulated(true)
+                memberDao.deleteBySimulated(true)
+                placeDao.deleteDemoPlaces()
+                historyDao.deleteDemoHistory()
+                notificationDao.deleteDemoNotifications()
+            }
+        }
+
+        val provider = providerRouter.resolveActiveProvider()
+
+        val circlesResult = provider.getCircles()
+        val circles = when (circlesResult) {
+            is AppResult.Error -> {
+                val failed = SyncStatus.Failed(
+                    message = circlesResult.error.userMessage,
+                    code = circlesResult.error.code,
+                    attemptedAtMillis = now
+                )
+                _syncStatus.value = failed
+                return@withLock failed
+            }
+            is AppResult.Success -> circlesResult.data
+        }
+
+        val circleIds = circles.map { it.id }
+        val activeCircleId = if (circleIds.isEmpty()) {
+            database.withTransaction {
+                circleDao.clearAll()
+                memberDao.clearAll()
+            }
+            preferencesRepository.clearActiveCircleId()
+            null
+        } else {
+            database.withTransaction {
+                circleDao.deleteNotIn(circleIds)
+                memberDao.deleteNotInCircles(circleIds)
+                circleDao.upsertAll(circles.map { it.toEntity() })
+            }
+            if (prefs.activeCircleId == null || prefs.activeCircleId !in circleIds) {
+                val firstId = circles.first().id
+                preferencesRepository.setActiveCircleId(firstId)
+                firstId
+            } else {
+                prefs.activeCircleId
+            }
+        }
+
+        var totalMembers = 0
+        var activeCircleMemberCount = 0
+        var firstMemberError: AppError? = null
+
+        for (circle in circles) {
+            val previousMembers = memberDao.getByCircle(circle.id)
+                .map { it.toDomain() }
+                .associateBy { it.id }
+
+            val fetchedPlaces = when {
+                prefs.providerMode == ProviderMode.DEMO -> {
+                    if (placeDao.getByCircle(circle.id).none { !it.isLocalOnly }) {
+                        (provider.getPlaces(circle.id) as? AppResult.Success)?.data
+                    } else null
+                }
+                else -> (provider.getPlaces(circle.id) as? AppResult.Success)?.data
+            }
+
+            if (fetchedPlaces != null) {
+                database.withTransaction {
+                    if (prefs.providerMode != ProviderMode.DEMO) {
+                        placeDao.deleteSyncedByCircle(circle.id)
+                    }
+                    placeDao.upsertAll(fetchedPlaces.map { it.toEntity() })
+                }
+            }
+
+            val allPlaces = placeDao.getByCircle(circle.id).map { it.toDomain() }
+
+            when (val membersRes = provider.getMembers(circle.id)) {
+                is AppResult.Error -> {
+                    if (firstMemberError == null) firstMemberError = membersRes.error
+                }
+                is AppResult.Success -> {
+                    val members = membersRes.data
+                    totalMembers += members.size
+                    if (circle.id == activeCircleId) {
+                        activeCircleMemberCount = members.size
+                    }
+
+                    // Atomic delete-stale + upsert prevents mid-sync flicker
+                    database.withTransaction {
+                        if (members.isEmpty()) {
+                            memberDao.deleteByCircle(circle.id)
+                        } else {
+                            memberDao.deleteStaleInCircle(circle.id, members.map { it.id })
+                            memberDao.upsertAll(members.map { it.toEntity() })
+                        }
+                    }
+
+                    for (member in members) {
+                        recordHistoryIfChanged(member, now)
+                        evaluateMemberAlerts(previousMembers[member.id], member, prefs.alertSettings, postSystemNotifications)
+                    }
+
+                    if (prefs.alertSettings.placeAlertsEnabled) {
+                        val transitions = geofenceEngine.evaluateTransitions(previousMembers, members, allPlaces)
+                        for (ev in transitions) {
+                            val action = if (ev.transition == GeofenceTransition.ENTERED) "arrived at" else "left"
+                            alertDispatcher.dispatch(
+                                AppNotification(
+                                    title = if (ev.transition == GeofenceTransition.ENTERED) "Arrived: ${ev.place.name}" else "Left: ${ev.place.name}",
+                                    message = "${ev.memberName} $action ${ev.place.name}",
+                                    category = if (ev.transition == GeofenceTransition.ENTERED) NotificationCategory.PLACE_ARRIVAL else NotificationCategory.PLACE_DEPARTURE,
+                                    memberId = ev.memberId,
+                                    circleId = ev.circleId,
+                                    timestampMillis = now
+                                ),
+                                postSystemNotification = postSystemNotifications
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        if (prefs.localHistoryRetentionDays > 0) {
+            val cutoff = now - prefs.localHistoryRetentionDays * 86_400_000L
+            historyDao.pruneOlderThan(cutoff)
+        }
+
+        if (totalMembers == 0 && firstMemberError != null) {
+            val failed = SyncStatus.Failed(
+                message = firstMemberError.userMessage,
+                code = firstMemberError.code,
+                attemptedAtMillis = now
+            )
+            _syncStatus.value = failed
+            return@withLock failed
+        }
+
+        lastSuccessfulSyncMillis = now
+        val activeCircleName = circles.firstOrNull { it.id == activeCircleId }?.name ?: "OpenCircle"
+        updateWidgetState(activeCircleName, activeCircleMemberCount, now)
+
+        val success = SyncStatus.Success(
+            syncedAtMillis = now,
+            isSimulated = provider.isSimulated,
+            memberCount = totalMembers
+        )
+        _syncStatus.value = success
+        success
+    }
+
+    fun markLocationSharingDisabled() {
+        _locationUploadStatus.value = LocationUploadStatus.Disabled
+    }
+
+    fun markLocationSharingPermissionMissing() {
+        _locationUploadStatus.value = LocationUploadStatus.Failed(
+            code = "PERMISSION_DENIED",
+            message = "Location permission is required to share your position.",
+            attemptedAtMillis = System.currentTimeMillis()
+        )
+    }
+
+    suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> {
+        return providerRouter.resolveActiveProvider().publishOwnLocation(telemetry)
+    }
+
+    suspend fun publishAndRefresh(telemetry: DeviceTelemetry): LocationUploadStatus {
+        _locationUploadStatus.value = LocationUploadStatus.Uploading
+        val now = System.currentTimeMillis()
+        return when (val res = publishOwnLocation(telemetry)) {
+            is AppResult.Success -> {
+                val ok = LocationUploadStatus.Success(now, telemetry.latitude, telemetry.longitude)
+                _locationUploadStatus.value = ok
+                syncAll(postSystemNotifications = false)
+                ok
+            }
+            is AppResult.Error -> {
+                val fail = LocationUploadStatus.Failed(res.error.code, res.error.userMessage, now)
+                _locationUploadStatus.value = fail
+                fail
+            }
+        }
+    }
+
+    suspend fun publishOwnLocationNow(locationMode: String = "fore"): LocationUploadStatus {
+        if (!telemetryProvider.hasLocationPermission()) {
+            val err = LocationUploadStatus.Failed(
+                code = "PERMISSION_DENIED",
+                message = "Location permission not granted.",
+                attemptedAtMillis = System.currentTimeMillis()
+            )
+            _locationUploadStatus.value = err
+            return err
+        }
+        _locationUploadStatus.value = LocationUploadStatus.WaitingForFix
+        val telemetry = telemetryProvider.captureCurrentTelemetry(locationMode)
+        if (telemetry == null) {
+            val err = LocationUploadStatus.Failed(
+                code = "NO_FIX",
+                message = "No GPS/network location fix available yet. Make sure device Location is turned on.",
+                attemptedAtMillis = System.currentTimeMillis()
+            )
+            _locationUploadStatus.value = err
+            return err
+        }
+        return publishAndRefresh(telemetry)
+    }
+
+    private fun updateWidgetState(circleName: String, memberCount: Int, updatedMillis: Long) {
+        val prefs = context.getSharedPreferences(WIDGET_PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString(KEY_WIDGET_CIRCLE_NAME, circleName)
+            .putInt(KEY_WIDGET_MEMBER_COUNT, memberCount)
+            .putLong(KEY_WIDGET_UPDATED_MILLIS, updatedMillis)
+            .apply()
+        val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE).apply {
+            setPackage(context.packageName)
+        }
+        runCatching { context.sendBroadcast(intent) }
+    }
+
+    suspend fun testConnection(): AppResult<String> {
+        val provider = providerRouter.resolveActiveProvider()
+        return when (val accountRes = provider.getAccount()) {
+            is AppResult.Error -> accountRes
+            is AppResult.Success -> {
+                val label = if (accountRes.data.isSimulated) "Demo Mode (Simulated Local)" else "Live Authorized Connection"
+                AppResult.Success("OK — $label • Signed in as ${accountRes.data.displayName}")
+            }
+        }
+    }
+
+    suspend fun requestMemberLocationUpdate(circleId: String, memberId: String): AppResult<Boolean> =
+        providerRouter.resolveActiveProvider().requestLocationUpdate(circleId, memberId)
+
+    private suspend fun recordHistoryIfChanged(member: CircleMember, nowMillis: Long) {
+        val loc = member.location ?: return
+        val existingCount = historyDao.countForMember(member.id)
+        if (existingCount == 0 && member.isSimulated) {
+            val seeded = providerRouter.demoProvider.generateSeedHistory(member, nowMillis)
+            historyDao.insertAll(seeded.map { it.toEntity() })
+        }
+
+        val latest = historyDao.getLatestForMember(member.id)
+        val shouldInsert = if (latest == null) {
+            true
+        } else {
+            val movedMeters = GeoMath.haversineDistanceMeters(
+                latest.latitude, latest.longitude, loc.latitude, loc.longitude
+            )
+            movedMeters >= 20.0 || (nowMillis - latest.timestampMillis) >= 10 * 60_000L
+        }
+
+        if (shouldInsert) {
+            historyDao.insert(
+                LocationHistoryPoint(
+                    memberId = member.id,
+                    circleId = member.circleId,
+                    latitude = loc.latitude,
+                    longitude = loc.longitude,
+                    accuracyMeters = loc.accuracyMeters,
+                    speedMetersPerSecond = loc.speedMetersPerSecond,
+                    batteryPercent = member.batteryPercent,
+                    isDriving = loc.isDriving,
+                    placeName = loc.placeName,
+                    timestampMillis = loc.timestampMillis.takeIf { it > 0L } ?: nowMillis
+                ).toEntity()
+            )
+        }
+    }
+
+    private suspend fun evaluateMemberAlerts(
+        previous: CircleMember?,
+        current: CircleMember,
+        alertSettings: org.opencircle.core.model.AlertSettings,
+        postSystemNotification: Boolean
+    ) {
+        val now = System.currentTimeMillis()
+        if (alertSettings.lowBatteryEnabled) {
+            val currBat = current.batteryPercent
+            val prevBat = previous?.batteryPercent
+            if (currBat != null && currBat <= alertSettings.lowBatteryThresholdPercent &&
+                !current.isCharging &&
+                (prevBat == null || prevBat > alertSettings.lowBatteryThresholdPercent)
+            ) {
+                alertDispatcher.dispatch(
+                    AppNotification(
+                        title = "Low Battery: ${current.firstName}",
+                        message = "${current.displayName}'s battery dropped to $currBat%",
+                        category = NotificationCategory.LOW_BATTERY,
+                        memberId = current.id,
+                        circleId = current.circleId,
+                        timestampMillis = now
+                    ),
+                    postSystemNotification = postSystemNotification
+                )
+            }
+        }
+
+        if (alertSettings.speedAlertEnabled) {
+            val currSpeed = current.location?.speedKmh ?: 0f
+            val prevSpeed = previous?.location?.speedKmh ?: 0f
+            if (currSpeed >= alertSettings.speedThresholdKmh && prevSpeed < alertSettings.speedThresholdKmh) {
+                alertDispatcher.dispatch(
+                    AppNotification(
+                        title = "Speed Alert: ${current.firstName}",
+                        message = "${current.displayName} reached ${currSpeed.toInt()} km/h",
+                        category = NotificationCategory.SPEED_ALERT,
+                        memberId = current.id,
+                        circleId = current.circleId,
+                        timestampMillis = now
+                    ),
+                    postSystemNotification = postSystemNotification
+                )
+            }
+        }
+    }
+
+    companion object {
+        const val WIDGET_PREFS_NAME = "opencircle_widget_state"
+        const val KEY_WIDGET_CIRCLE_NAME = "circle_name"
+        const val KEY_WIDGET_MEMBER_COUNT = "member_count"
+        const val KEY_WIDGET_UPDATED_MILLIS = "updated_millis"
+    }
+}
+
+@HiltWorker
+class CircleSyncWorker @AssistedInject constructor(
+    @Assisted appContext: Context,
+    @Assisted params: WorkerParameters,
+    private val syncCoordinator: CircleSyncCoordinator,
+    private val preferencesRepository: UserPreferencesRepository,
+    private val telemetryProvider: DeviceTelemetryProvider
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val prefs = preferencesRepository.current()
+        if (prefs.shareOwnLocation && telemetryProvider.hasLocationPermission()) {
+            syncCoordinator.publishOwnLocationNow(locationMode = "srt")
+        }
+        return when (syncCoordinator.syncAll(postSystemNotifications = true)) {
+            is SyncStatus.Success -> Result.success()
+            is SyncStatus.Failed -> Result.retry()
+            else -> Result.success()
+        }
+    }
+
+    companion object {
+        private const val UNIQUE_WORK_NAME = "opencircle_periodic_sync"
+
+        fun schedule(context: Context, intervalMinutes: Int) {
+            val safeMinutes = intervalMinutes.coerceIn(15, 120).toLong()
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+                .build()
+            val request = PeriodicWorkRequestBuilder<CircleSyncWorker>(safeMinutes, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+                UNIQUE_WORK_NAME,
+                ExistingPeriodicWorkPolicy.UPDATE,
+                request
+            )
+        }
+    }
+}

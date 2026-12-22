@@ -1,0 +1,177 @@
+package org.opencircle.storage.prefs
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import org.opencircle.core.model.AlertSettings
+import org.opencircle.core.model.DashboardConfig
+import org.opencircle.core.model.DistanceUnit
+import org.opencircle.core.model.MapStyle
+import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.ThemeMode
+import org.opencircle.core.model.UserPreferences
+import javax.inject.Inject
+import javax.inject.Singleton
+
+private val Context.userPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "opencircle_preferences"
+)
+
+@Singleton
+class UserPreferencesRepository @Inject constructor(
+    @ApplicationContext private val context: Context
+) {
+    private object Keys {
+        val PROVIDER_MODE = stringPreferencesKey("provider_mode")
+        val CUSTOM_BASE_URL = stringPreferencesKey("custom_base_url")
+        val ACTIVE_CIRCLE_ID = stringPreferencesKey("active_circle_id")
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val DYNAMIC_COLORS = booleanPreferencesKey("dynamic_colors")
+        val DISTANCE_UNIT = stringPreferencesKey("distance_unit")
+        val MAP_STYLE = stringPreferencesKey("map_style")
+        val SYNC_INTERVAL_MINUTES = intPreferencesKey("sync_interval_minutes")
+        val HISTORY_RETENTION_DAYS = intPreferencesKey("history_retention_days")
+
+        val PLACE_ALERTS = booleanPreferencesKey("place_alerts")
+        val LOW_BATTERY_ALERTS = booleanPreferencesKey("low_battery_alerts")
+        val LOW_BATTERY_THRESHOLD = intPreferencesKey("low_battery_threshold")
+        val SPEED_ALERTS = booleanPreferencesKey("speed_alerts")
+        val SPEED_THRESHOLD_KMH = intPreferencesKey("speed_threshold_kmh")
+
+        val DASH_KPI = booleanPreferencesKey("dash_kpi")
+        val DASH_MEMBERS = booleanPreferencesKey("dash_members")
+        val DASH_ALERTS = booleanPreferencesKey("dash_alerts")
+        val DASH_QUICK_ACTIONS = booleanPreferencesKey("dash_quick_actions")
+
+        val DEMO_SIMULATION = booleanPreferencesKey("demo_simulation")
+        val PRIVACY_CONSENT = booleanPreferencesKey("privacy_consent_accepted")
+        val SHARE_OWN_LOCATION = booleanPreferencesKey("share_own_location")
+        val LOCATION_PUBLISH_INTERVAL_SEC = intPreferencesKey("location_publish_interval_sec")
+    }
+
+    val preferencesFlow: Flow<UserPreferences> = context.userPreferencesDataStore.data.map { prefs ->
+        UserPreferences(
+            providerMode = prefs[Keys.PROVIDER_MODE]
+                ?.let { runCatching { ProviderMode.valueOf(it) }.getOrNull() }
+                ?: ProviderMode.DEMO,
+            customBaseUrl = prefs[Keys.CUSTOM_BASE_URL] ?: "",
+            activeCircleId = prefs[Keys.ACTIVE_CIRCLE_ID],
+            themeMode = prefs[Keys.THEME_MODE]
+                ?.let { runCatching { ThemeMode.valueOf(it) }.getOrNull() }
+                ?: ThemeMode.SYSTEM,
+            dynamicColors = prefs[Keys.DYNAMIC_COLORS] ?: true,
+            distanceUnit = prefs[Keys.DISTANCE_UNIT]
+                ?.let { runCatching { DistanceUnit.valueOf(it) }.getOrNull() }
+                ?: DistanceUnit.METRIC,
+            mapStyle = prefs[Keys.MAP_STYLE]
+                ?.let { runCatching { MapStyle.valueOf(it) }.getOrNull() }
+                ?: MapStyle.OSM_STANDARD,
+            syncIntervalMinutes = (prefs[Keys.SYNC_INTERVAL_MINUTES] ?: 30).coerceIn(15, 120),
+            localHistoryRetentionDays = prefs[Keys.HISTORY_RETENTION_DAYS] ?: 0,
+            alertSettings = AlertSettings(
+                placeAlertsEnabled = prefs[Keys.PLACE_ALERTS] ?: true,
+                lowBatteryEnabled = prefs[Keys.LOW_BATTERY_ALERTS] ?: true,
+                lowBatteryThresholdPercent = (prefs[Keys.LOW_BATTERY_THRESHOLD] ?: 20).coerceIn(5, 50),
+                speedAlertEnabled = prefs[Keys.SPEED_ALERTS] ?: true,
+                speedThresholdKmh = (prefs[Keys.SPEED_THRESHOLD_KMH] ?: 120).coerceIn(60, 200)
+            ),
+            dashboardConfig = DashboardConfig(
+                showKpiRow = prefs[Keys.DASH_KPI] ?: true,
+                showMemberHighlights = prefs[Keys.DASH_MEMBERS] ?: true,
+                showRecentAlerts = prefs[Keys.DASH_ALERTS] ?: true,
+                showQuickActions = prefs[Keys.DASH_QUICK_ACTIONS] ?: true
+            ),
+            demoSimulationEnabled = prefs[Keys.DEMO_SIMULATION] ?: true,
+            privacyConsentAccepted = prefs[Keys.PRIVACY_CONSENT] ?: false,
+            shareOwnLocation = prefs[Keys.SHARE_OWN_LOCATION] ?: false,
+            locationPublishIntervalSeconds = (prefs[Keys.LOCATION_PUBLISH_INTERVAL_SEC] ?: 60).coerceIn(30, 300)
+        )
+    }
+
+    suspend fun current(): UserPreferences = preferencesFlow.first()
+
+    suspend fun setProviderMode(mode: ProviderMode, customBaseUrl: String? = null) {
+        context.userPreferencesDataStore.edit {
+            it[Keys.PROVIDER_MODE] = mode.name
+            if (customBaseUrl != null) it[Keys.CUSTOM_BASE_URL] = customBaseUrl.trim()
+        }
+    }
+
+    suspend fun setActiveCircleId(circleId: String) {
+        context.userPreferencesDataStore.edit { it[Keys.ACTIVE_CIRCLE_ID] = circleId }
+    }
+
+    suspend fun clearActiveCircleId() {
+        context.userPreferencesDataStore.edit { it.remove(Keys.ACTIVE_CIRCLE_ID) }
+    }
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.userPreferencesDataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setDynamicColors(enabled: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.DYNAMIC_COLORS] = enabled }
+    }
+
+    suspend fun setDistanceUnit(unit: DistanceUnit) {
+        context.userPreferencesDataStore.edit { it[Keys.DISTANCE_UNIT] = unit.name }
+    }
+
+    suspend fun setMapStyle(style: MapStyle) {
+        context.userPreferencesDataStore.edit { it[Keys.MAP_STYLE] = style.name }
+    }
+
+    suspend fun setSyncIntervalMinutes(minutes: Int) {
+        context.userPreferencesDataStore.edit { it[Keys.SYNC_INTERVAL_MINUTES] = minutes.coerceIn(15, 120) }
+    }
+
+    suspend fun setHistoryRetentionDays(days: Int) {
+        context.userPreferencesDataStore.edit { it[Keys.HISTORY_RETENTION_DAYS] = days.coerceAtLeast(0) }
+    }
+
+    suspend fun updateAlertSettings(settings: AlertSettings) {
+        context.userPreferencesDataStore.edit {
+            it[Keys.PLACE_ALERTS] = settings.placeAlertsEnabled
+            it[Keys.LOW_BATTERY_ALERTS] = settings.lowBatteryEnabled
+            it[Keys.LOW_BATTERY_THRESHOLD] = settings.lowBatteryThresholdPercent.coerceIn(5, 50)
+            it[Keys.SPEED_ALERTS] = settings.speedAlertEnabled
+            it[Keys.SPEED_THRESHOLD_KMH] = settings.speedThresholdKmh.coerceIn(60, 200)
+        }
+    }
+
+    suspend fun updateDashboardConfig(config: DashboardConfig) {
+        context.userPreferencesDataStore.edit {
+            it[Keys.DASH_KPI] = config.showKpiRow
+            it[Keys.DASH_MEMBERS] = config.showMemberHighlights
+            it[Keys.DASH_ALERTS] = config.showRecentAlerts
+            it[Keys.DASH_QUICK_ACTIONS] = config.showQuickActions
+        }
+    }
+
+    suspend fun setDemoSimulationEnabled(enabled: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.DEMO_SIMULATION] = enabled }
+    }
+
+    suspend fun setPrivacyConsentAccepted(accepted: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.PRIVACY_CONSENT] = accepted }
+    }
+
+    suspend fun setShareOwnLocation(enabled: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.SHARE_OWN_LOCATION] = enabled }
+    }
+
+    suspend fun setLocationPublishIntervalSeconds(seconds: Int) {
+        context.userPreferencesDataStore.edit {
+            it[Keys.LOCATION_PUBLISH_INTERVAL_SEC] = seconds.coerceIn(30, 300)
+        }
+    }
+}

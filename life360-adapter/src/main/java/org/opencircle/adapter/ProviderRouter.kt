@@ -1,0 +1,88 @@
+package org.opencircle.adapter
+
+import org.opencircle.authentication.AuthRepository
+import org.opencircle.core.model.Circle
+import org.opencircle.core.model.CircleMember
+import org.opencircle.core.model.DeviceTelemetry
+import org.opencircle.core.model.Place
+import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.UserAccount
+import org.opencircle.core.provider.CircleDataProvider
+import org.opencircle.core.result.AppError
+import org.opencircle.core.result.AppResult
+import org.opencircle.network.api.Life360ApiService
+import org.opencircle.network.di.Life360ServiceFactory
+import org.opencircle.storage.prefs.UserPreferencesRepository
+import javax.inject.Inject
+import javax.inject.Singleton
+
+/**
+ * Dynamically routes calls to DemoCircleDataProvider, Life360RestProvider,
+ * or a user-configured HTTPS endpoint adapter based on current preferences.
+ */
+@Singleton
+class ProviderRouter @Inject constructor(
+    val demoProvider: DemoCircleDataProvider,
+    private val defaultLife360ApiService: Life360ApiService,
+    private val serviceFactory: Life360ServiceFactory,
+    private val authRepository: AuthRepository,
+    private val preferencesRepository: UserPreferencesRepository
+) : CircleDataProvider {
+
+    override val providerMode: ProviderMode
+        get() = ProviderMode.DEMO
+
+    override val isSimulated: Boolean
+        get() = true
+
+    suspend fun resolveActiveProvider(): CircleDataProvider {
+        val prefs = preferencesRepository.current()
+        return when (prefs.providerMode) {
+            ProviderMode.DEMO -> demoProvider
+            ProviderMode.LIFE360_TOKEN -> Life360RestProvider(
+                apiService = defaultLife360ApiService,
+                tokenProvider = { authRepository.getActiveTokenForMode(ProviderMode.LIFE360_TOKEN) },
+                providerMode = ProviderMode.LIFE360_TOKEN,
+                requireToken = true
+            )
+            ProviderMode.CUSTOM_ENDPOINT -> {
+                val url = prefs.customBaseUrl.trim()
+                if (!url.startsWith("https://")) {
+                    return MisconfiguredProvider(
+                        "Custom endpoint must use HTTPS. Update Data Source settings."
+                    )
+                }
+                val service = runCatching { serviceFactory.create(url) }.getOrNull()
+                    ?: return MisconfiguredProvider("Invalid custom endpoint URL: $url")
+                Life360RestProvider(
+                    apiService = service,
+                    tokenProvider = { authRepository.getActiveTokenForMode(ProviderMode.CUSTOM_ENDPOINT) },
+                    providerMode = ProviderMode.CUSTOM_ENDPOINT,
+                    requireToken = false
+                )
+            }
+        }
+    }
+
+    override suspend fun getAccount(): AppResult<UserAccount> = resolveActiveProvider().getAccount()
+    override suspend fun getCircles(): AppResult<List<Circle>> = resolveActiveProvider().getCircles()
+    override suspend fun getMembers(circleId: String): AppResult<List<CircleMember>> =
+        resolveActiveProvider().getMembers(circleId)
+    override suspend fun getPlaces(circleId: String): AppResult<List<Place>> =
+        resolveActiveProvider().getPlaces(circleId)
+    override suspend fun requestLocationUpdate(circleId: String, memberId: String): AppResult<Boolean> =
+        resolveActiveProvider().requestLocationUpdate(circleId, memberId)
+    override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> =
+        resolveActiveProvider().publishOwnLocation(telemetry)
+
+    private class MisconfiguredProvider(private val reason: String) : CircleDataProvider {
+        override val providerMode: ProviderMode = ProviderMode.CUSTOM_ENDPOINT
+        override val isSimulated: Boolean = false
+        override suspend fun getAccount(): AppResult<UserAccount> = AppResult.Error(AppError.InvalidConfiguration(reason))
+        override suspend fun getCircles(): AppResult<List<Circle>> = AppResult.Error(AppError.InvalidConfiguration(reason))
+        override suspend fun getMembers(circleId: String): AppResult<List<CircleMember>> = AppResult.Error(AppError.InvalidConfiguration(reason))
+        override suspend fun getPlaces(circleId: String): AppResult<List<Place>> = AppResult.Error(AppError.InvalidConfiguration(reason))
+        override suspend fun requestLocationUpdate(circleId: String, memberId: String): AppResult<Boolean> = AppResult.Error(AppError.InvalidConfiguration(reason))
+        override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> = AppResult.Error(AppError.InvalidConfiguration(reason))
+    }
+}

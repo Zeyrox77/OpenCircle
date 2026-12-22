@@ -1,0 +1,593 @@
+package org.opencircle.android.ui.dashboard
+
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ArrowDropDown
+import androidx.compose.material.icons.outlined.BatteryAlert
+import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.DirectionsCar
+import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Place
+import androidx.compose.material.icons.outlined.Science
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import org.opencircle.core.geo.GeoMath
+import org.opencircle.core.model.AppNotification
+import org.opencircle.core.model.Circle
+import org.opencircle.core.model.CircleMember
+import org.opencircle.core.model.DashboardConfig
+import org.opencircle.core.model.DistanceUnit
+import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.SyncStatus
+import org.opencircle.location.sharing.BackgroundReadinessHelper
+import org.opencircle.location.sharing.LocationSharingService
+import org.opencircle.location.sync.CircleSyncCoordinator
+import org.opencircle.members.MemberListCard
+import org.opencircle.storage.db.CircleDao
+import org.opencircle.storage.db.MemberDao
+import org.opencircle.storage.db.NotificationDao
+import org.opencircle.storage.db.PlaceDao
+import org.opencircle.storage.db.toDomain
+import org.opencircle.storage.prefs.UserPreferencesRepository
+import javax.inject.Inject
+
+data class DashboardUiState(
+    val circles: List<Circle> = emptyList(),
+    val activeCircle: Circle? = null,
+    val members: List<CircleMember> = emptyList(),
+    val placesCount: Int = 0,
+    val recentAlerts: List<AppNotification> = emptyList(),
+    val unreadAlerts: Int = 0,
+    val providerMode: ProviderMode = ProviderMode.DEMO,
+    val distanceUnit: DistanceUnit = DistanceUnit.METRIC,
+    val config: DashboardConfig = DashboardConfig(),
+    val syncStatus: SyncStatus = SyncStatus.Idle,
+    val shareOwnLocation: Boolean = false,
+    val locationUploadStatus: LocationUploadStatus = LocationUploadStatus.Disabled,
+    val lowBatteryCount: Int = 0,
+    val drivingCount: Int = 0
+)
+
+@HiltViewModel
+class DashboardViewModel @Inject constructor(
+    circleDao: CircleDao,
+    memberDao: MemberDao,
+    placeDao: PlaceDao,
+    notificationDao: NotificationDao,
+    private val preferencesRepository: UserPreferencesRepository,
+    private val syncCoordinator: CircleSyncCoordinator
+) : ViewModel() {
+
+    val uiState: StateFlow<DashboardUiState> = combine(
+        combine(circleDao.observeAll(), memberDao.observeAll(), placeDao.observeAll()) { c, m, p -> Triple(c, m, p) },
+        notificationDao.observeAll(),
+        preferencesRepository.preferencesFlow,
+        syncCoordinator.syncStatus,
+        syncCoordinator.locationUploadStatus
+    ) { db, notifEntities, prefs, sync, upload ->
+        val (circles, members, places) = db
+        val domainCircles = circles.map { it.toDomain() }
+        val activeCircle = domainCircles.firstOrNull { it.id == prefs.activeCircleId } ?: domainCircles.firstOrNull()
+        val cid = activeCircle?.id
+        val circleMembers = members.filter { cid == null || it.circleId == cid }.map { it.toDomain() }
+        val circlePlacesCount = places.count { cid == null || it.circleId == cid }
+        val notifs = notifEntities.map { it.toDomain() }
+
+        DashboardUiState(
+            circles = domainCircles,
+            activeCircle = activeCircle,
+            members = circleMembers,
+            placesCount = circlePlacesCount,
+            recentAlerts = notifs.take(3),
+            unreadAlerts = notifs.count { !it.isRead },
+            providerMode = prefs.providerMode,
+            distanceUnit = prefs.distanceUnit,
+            config = prefs.dashboardConfig,
+            syncStatus = sync,
+            shareOwnLocation = prefs.shareOwnLocation,
+            locationUploadStatus = upload,
+            lowBatteryCount = circleMembers.count {
+                (it.batteryPercent ?: 100) <= prefs.alertSettings.lowBatteryThresholdPercent && !it.isCharging
+            },
+            drivingCount = circleMembers.count { it.location?.isDriving == true }
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DashboardUiState())
+
+    init {
+        viewModelScope.launch {
+            syncCoordinator.syncIfStale()
+        }
+    }
+
+    fun selectCircle(circleId: String) {
+        viewModelScope.launch { preferencesRepository.setActiveCircleId(circleId) }
+    }
+
+    fun refresh() {
+        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = true) }
+    }
+
+    fun setShareOwnLocation(context: android.content.Context, enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setShareOwnLocation(enabled)
+            if (enabled) {
+                LocationSharingService.start(context)
+            } else {
+                LocationSharingService.stop(context)
+                syncCoordinator.markLocationSharingDisabled()
+            }
+        }
+    }
+
+    fun sendLocationNow() {
+        viewModelScope.launch { syncCoordinator.publishOwnLocationNow(locationMode = "fore") }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DashboardScreen(
+    onOpenMap: () -> Unit,
+    onOpenCircles: () -> Unit,
+    onOpenPlaces: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenNotifications: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onOpenLogin: () -> Unit,
+    onOpenMemberDetail: (String) -> Unit,
+    viewModel: DashboardViewModel = hiltViewModel()
+) {
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var showCircleMenu by remember { mutableStateOf(false) }
+    var showReadinessDialog by remember { mutableStateOf(false) }
+    var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                readiness = BackgroundReadinessHelper.check(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val backgroundLocationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        readiness = BackgroundReadinessHelper.check(context)
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val hasLocation = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        readiness = BackgroundReadinessHelper.check(context)
+        if (hasLocation) {
+            viewModel.setShareOwnLocation(context, true)
+            if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
+                showReadinessDialog = true
+            }
+        }
+    }
+
+    val requestSharingPermissions = {
+        val perms = buildList {
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    PullToRefreshBox(
+        isRefreshing = state.syncStatus is SyncStatus.Syncing,
+        onRefresh = viewModel::refresh,
+        modifier = Modifier.fillMaxSize()
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Header with clickable Circle Switcher
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("OpenCircle", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+                        Box {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.clickable(enabled = state.circles.size > 1) {
+                                    showCircleMenu = true
+                                }
+                            ) {
+                                Text(
+                                    state.activeCircle?.name ?: "Loading circles...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (state.circles.size > 1) {
+                                    Icon(Icons.Outlined.ArrowDropDown, contentDescription = "Switch circle")
+                                }
+                            }
+                            DropdownMenu(expanded = showCircleMenu, onDismissRequest = { showCircleMenu = false }) {
+                                state.circles.forEach { circle ->
+                                    DropdownMenuItem(
+                                        text = { Text(circle.name) },
+                                        onClick = {
+                                            viewModel.selectCircle(circle.id)
+                                            showCircleMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    IconButton(onClick = onOpenNotifications) {
+                        Icon(Icons.Outlined.Notifications, contentDescription = "Alerts")
+                    }
+                    if (state.syncStatus is SyncStatus.Syncing) {
+                        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                    } else {
+                        IconButton(onClick = viewModel::refresh) {
+                            Icon(Icons.Outlined.Sync, contentDescription = "Sync now")
+                        }
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (state.providerMode == ProviderMode.DEMO) {
+                        AssistChip(
+                            onClick = onOpenSettings,
+                            label = { Text("Simulated Demo Data") },
+                            leadingIcon = { Icon(Icons.Outlined.Science, null, Modifier.size(16.dp)) }
+                        )
+                    }
+                    val syncLabel = when (val s = state.syncStatus) {
+                        is SyncStatus.Success -> "Synced ${GeoMath.formatRelativeTime(s.syncedAtMillis)}"
+                        is SyncStatus.Failed -> "Sync issue (${s.code})"
+                        SyncStatus.Syncing -> "Syncing..."
+                        SyncStatus.Idle -> "Ready"
+                    }
+                    Text(syncLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+
+            // Live Own-Location Sharing Card
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (state.shareOwnLocation) MaterialTheme.colorScheme.primaryContainer
+                        else MaterialTheme.colorScheme.surfaceContainerLow
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.MyLocation, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Share My Location", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                val statusText = when (val u = state.locationUploadStatus) {
+                                    LocationUploadStatus.Disabled -> if (state.shareOwnLocation) "Active" else "Off — view-only mode"
+                                    LocationUploadStatus.WaitingForFix -> "Acquiring GPS fix..."
+                                    LocationUploadStatus.Uploading -> "Uploading position..."
+                                    is LocationUploadStatus.Success -> "Sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)}"
+                                    is LocationUploadStatus.Failed -> "${u.code}: ${u.message}"
+                                }
+                                Text(
+                                    statusText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (state.locationUploadStatus is LocationUploadStatus.Failed) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (state.shareOwnLocation) {
+                                TextButton(onClick = viewModel::sendLocationNow) { Text("Send") }
+                            }
+                            Switch(
+                                checked = state.shareOwnLocation,
+                                onCheckedChange = { enable ->
+                                    if (enable) requestSharingPermissions()
+                                    else viewModel.setShareOwnLocation(context, false)
+                                }
+                            )
+                        }
+                        if (state.shareOwnLocation) {
+                            if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        AssistChip(
+                                            onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
+                                            label = { Text("Allow all the time") },
+                                            leadingIcon = { Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp)) }
+                                        )
+                                    }
+                                    if (!readiness.isBatteryUnrestricted) {
+                                        AssistChip(
+                                            onClick = { BackgroundReadinessHelper.openBatteryOptimizationSettings(context) },
+                                            label = { Text("Unrestricted battery") },
+                                            leadingIcon = { Icon(Icons.Outlined.BatteryChargingFull, null, Modifier.size(16.dp)) }
+                                        )
+                                    }
+                                }
+                            } else {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Outlined.CheckCircle, null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        "Background & Battery: Ready",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Sync error banner
+            val failedStatus = state.syncStatus as? SyncStatus.Failed
+            if (failedStatus != null) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            val title = when (failedStatus.code) {
+                                "HTTP_401", "CONFIG_ERROR" -> "Not signed in or session expired"
+                                "HTTP_403_WAF" -> "Life360 blocked the request"
+                                else -> "Sync failed (${failedStatus.code})"
+                            }
+                            Text(
+                                title,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                failedStatus.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            when (failedStatus.code) {
+                                "HTTP_401", "CONFIG_ERROR" -> {
+                                    Button(onClick = onOpenLogin) { Text("Sign in again") }
+                                }
+                                else -> {
+                                    TextButton(onClick = viewModel::refresh) { Text("Retry") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // KPI Row
+            if (state.config.showKpiRow) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        KpiCard("Members", "${state.members.size}", Icons.Outlined.Groups, Modifier.weight(1f))
+                        KpiCard("Driving", "${state.drivingCount}", Icons.Outlined.DirectionsCar, Modifier.weight(1f))
+                        KpiCard("Places", "${state.placesCount}", Icons.Outlined.Place, Modifier.weight(1f))
+                        KpiCard("Low Bat", "${state.lowBatteryCount}", Icons.Outlined.BatteryAlert, Modifier.weight(1f))
+                    }
+                }
+            }
+
+            // Quick Actions
+            if (state.config.showQuickActions) {
+                item {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        FilledTonalButton(onClick = onOpenMap, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.Map, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Map")
+                        }
+                        FilledTonalButton(onClick = onOpenPlaces, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.Place, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Places")
+                        }
+                        FilledTonalButton(onClick = onOpenCircles, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.Groups, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Circles")
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        FilledTonalButton(onClick = onOpenHistory, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.History, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Local History")
+                        }
+                        FilledTonalButton(onClick = onOpenSettings, modifier = Modifier.weight(1f)) {
+                            Icon(Icons.Outlined.Settings, null, Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Settings")
+                        }
+                    }
+                }
+            }
+
+            // Member Highlights
+            if (state.config.showMemberHighlights) {
+                item {
+                    Text("Circle Status", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                }
+                if (state.providerMode != ProviderMode.DEMO && state.members.isEmpty() && state.syncStatus !is SyncStatus.Syncing) {
+                    item {
+                        Text(
+                            "No circle data loaded yet.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                items(state.members, key = { "${it.circleId}:${it.id}" }) { member ->
+                    MemberListCard(
+                        member = member,
+                        unit = state.distanceUnit,
+                        onClick = { onOpenMemberDetail(member.id) }
+                    )
+                }
+            }
+
+            // Recent Alerts
+            if (state.config.showRecentAlerts && state.recentAlerts.isNotEmpty()) {
+                item {
+                    Text("Recent Alerts", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                }
+                items(state.recentAlerts, key = { it.id }) { alert ->
+                    Card(
+                        onClick = onOpenNotifications,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(alert.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+                            Text(alert.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showReadinessDialog) {
+        AlertDialog(
+            onDismissRequest = { showReadinessDialog = false },
+            title = { Text("Keep Location Sharing Reliable") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "To keep sharing your location reliably when OpenCircle is closed or the screen is off:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        Button(
+                            onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Allow Location All the Time")
+                        }
+                    } else {
+                        Text("✓ Background location allowed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    if (!readiness.isBatteryUnrestricted) {
+                        Button(
+                            onClick = { BackgroundReadinessHelper.openBatteryOptimizationSettings(context) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Set Battery to Unrestricted")
+                        }
+                    } else {
+                        Text("✓ Battery set to Unrestricted", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showReadinessDialog = false }) { Text("Done") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun KpiCard(label: String, value: String, icon: ImageVector, modifier: Modifier = Modifier) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(4.dp))
+            Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}

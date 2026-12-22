@@ -1,0 +1,546 @@
+package org.opencircle.settings
+
+import android.Manifest
+import android.content.Context
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BatteryChargingFull
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CloudSync
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewModelScope
+import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import org.opencircle.authentication.AuthRepository
+import org.opencircle.authentication.store.SecureCredentialStore
+import org.opencircle.authentication.ui.ConnectionSetupSheet
+import org.opencircle.core.geo.GeoMath
+import org.opencircle.core.model.AlertSettings
+import org.opencircle.core.model.DashboardConfig
+import org.opencircle.core.model.DistanceUnit
+import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.ThemeMode
+import org.opencircle.core.model.UserPreferences
+import org.opencircle.core.result.AppResult
+import org.opencircle.location.sharing.BackgroundReadinessHelper
+import org.opencircle.location.sharing.LocationSharingService
+import org.opencircle.location.sync.CircleSyncCoordinator
+import org.opencircle.location.sync.CircleSyncWorker
+import org.opencircle.storage.db.CircleDao
+import org.opencircle.storage.db.LocationHistoryDao
+import org.opencircle.storage.db.MemberDao
+import org.opencircle.storage.db.NotificationDao
+import org.opencircle.storage.db.PlaceDao
+import org.opencircle.storage.prefs.UserPreferencesRepository
+import javax.inject.Inject
+
+@HiltViewModel
+class SettingsViewModel @Inject constructor(
+    private val preferencesRepository: UserPreferencesRepository,
+    private val authRepository: AuthRepository,
+    private val credentialStore: SecureCredentialStore,
+    private val syncCoordinator: CircleSyncCoordinator,
+    private val circleDao: CircleDao,
+    private val memberDao: MemberDao,
+    private val placeDao: PlaceDao,
+    private val historyDao: LocationHistoryDao,
+    private val notificationDao: NotificationDao
+) : ViewModel() {
+    val preferences: StateFlow<UserPreferences> = preferencesRepository.preferencesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
+
+    val locationUploadStatus: StateFlow<LocationUploadStatus> = syncCoordinator.locationUploadStatus
+
+    fun maskedLife360Preview(): String? = credentialStore.maskedLife360Preview()
+    fun maskedCustomPreview(): String? = credentialStore.maskedCustomPreview()
+
+    fun useDemoMode() { viewModelScope.launch { authRepository.activateDemoMode(); syncCoordinator.syncAll(false) } }
+    fun saveLife360Token(token: String) { viewModelScope.launch { authRepository.configureLife360Token(token); syncCoordinator.syncAll(false) } }
+    fun saveCustomEndpoint(url: String, token: String) { viewModelScope.launch { authRepository.configureCustomEndpoint(url, token); syncCoordinator.syncAll(false) } }
+    fun clearAllTokens() { viewModelScope.launch { authRepository.clearAllCredentialsAndRevertToDemo(); syncCoordinator.syncAll(false) } }
+
+    fun signOut(context: Context) {
+        viewModelScope.launch {
+            LocationSharingService.stop(context)
+            preferencesRepository.setShareOwnLocation(false)
+            syncCoordinator.markLocationSharingDisabled()
+            // Clear local Room tables BEFORE flipping consent (which unmounts SettingsViewModel)
+            clearLocalCacheSuspend()
+            authRepository.signOut()
+        }
+    }
+
+    fun setShareOwnLocation(context: Context, enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setShareOwnLocation(enabled)
+            if (enabled) LocationSharingService.start(context)
+            else {
+                LocationSharingService.stop(context)
+                syncCoordinator.markLocationSharingDisabled()
+            }
+        }
+    }
+
+    fun setLocationPublishIntervalSeconds(seconds: Int) {
+        viewModelScope.launch { preferencesRepository.setLocationPublishIntervalSeconds(seconds) }
+    }
+
+    fun sendLocationNow() {
+        viewModelScope.launch { syncCoordinator.publishOwnLocationNow(locationMode = "fore") }
+    }
+
+    fun setThemeMode(mode: ThemeMode) { viewModelScope.launch { preferencesRepository.setThemeMode(mode) } }
+    fun setDynamicColors(enabled: Boolean) { viewModelScope.launch { preferencesRepository.setDynamicColors(enabled) } }
+    fun setDistanceUnit(unit: DistanceUnit) { viewModelScope.launch { preferencesRepository.setDistanceUnit(unit) } }
+    fun setSyncInterval(minutes: Int) { viewModelScope.launch { preferencesRepository.setSyncIntervalMinutes(minutes) } }
+    fun setHistoryRetention(days: Int) { viewModelScope.launch { preferencesRepository.setHistoryRetentionDays(days) } }
+    fun setDemoSimulation(enabled: Boolean) { viewModelScope.launch { preferencesRepository.setDemoSimulationEnabled(enabled) } }
+    fun updateAlerts(settings: AlertSettings) { viewModelScope.launch { preferencesRepository.updateAlertSettings(settings) } }
+    fun updateDashboard(config: DashboardConfig) { viewModelScope.launch { preferencesRepository.updateDashboardConfig(config) } }
+
+    suspend fun testConnection(): String {
+        return when (val res = syncCoordinator.testConnection()) {
+            is AppResult.Success -> res.data
+            is AppResult.Error -> "${res.error.code}: ${res.error.userMessage}"
+        }
+    }
+
+    fun syncNow() { viewModelScope.launch { syncCoordinator.syncAll(false) } }
+
+    private suspend fun clearLocalCacheSuspend() {
+        historyDao.clearAll()
+        notificationDao.clearAll()
+        memberDao.clearAll()
+        placeDao.clearAll()
+        circleDao.clearAll()
+    }
+
+    fun clearLocalCache() {
+        viewModelScope.launch { clearLocalCacheSuspend() }
+    }
+}
+
+@Composable
+fun SettingsScreen(
+    onOpenLife360Login: () -> Unit = {},
+    viewModel: SettingsViewModel = hiltViewModel()
+) {
+    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
+    val uploadStatus by viewModel.locationUploadStatus.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    var showConnectionSheet by remember { mutableStateOf(false) }
+    var showReadinessDialog by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
+    var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                readiness = BackgroundReadinessHelper.check(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val backgroundLocationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        readiness = BackgroundReadinessHelper.check(context)
+    }
+
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        readiness = BackgroundReadinessHelper.check(context)
+        if (granted) {
+            viewModel.setShareOwnLocation(context, true)
+            if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
+                showReadinessDialog = true
+            }
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("Settings", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "Customize appearance, sync behavior, alert rules, and provider connections",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // Data Source & Connection
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Key, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Data Source & Connection", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text(
+                        "Active Mode: " + when (prefs.providerMode) {
+                            ProviderMode.DEMO -> "Demo / Simulated (Offline)"
+                            ProviderMode.LIFE360_TOKEN -> "Life360 Authorized Token (Experimental)"
+                            ProviderMode.CUSTOM_ENDPOINT -> "Custom HTTPS Endpoint (${prefs.customBaseUrl})"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (prefs.providerMode == ProviderMode.DEMO) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text("Simulate movement drift on sync", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                            Switch(checked = prefs.demoSimulationEnabled, onCheckedChange = viewModel::setDemoSimulation)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onOpenLife360Login) { Text("Sign in with Life360") }
+                        OutlinedButton(onClick = { viewModel.signOut(context) }) { Text("Sign out") }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { showConnectionSheet = true }) { Text("Configure") }
+                        OutlinedButton(onClick = {
+                            scope.launch { testResult = viewModel.testConnection() }
+                        }) { Text("Test Connection") }
+                    }
+                    testResult?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            }
+        }
+
+        // Live Location Sharing
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.MyLocation, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Live Location Sharing", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    ToggleRow("Share my device location with circles", prefs.shareOwnLocation) { enable ->
+                        if (enable) {
+                            val perms = buildList {
+                                add(Manifest.permission.ACCESS_FINE_LOCATION)
+                                add(Manifest.permission.ACCESS_COARSE_LOCATION)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    add(Manifest.permission.POST_NOTIFICATIONS)
+                                }
+                            }
+                            locationPermissionLauncher.launch(perms.toTypedArray())
+                        } else {
+                            viewModel.setShareOwnLocation(context, false)
+                        }
+                    }
+                    Text("Upload interval: ${prefs.locationPublishIntervalSeconds}s", style = MaterialTheme.typography.bodySmall)
+                    Slider(
+                        value = prefs.locationPublishIntervalSeconds.toFloat(),
+                        onValueChange = { viewModel.setLocationPublishIntervalSeconds(it.toInt()) },
+                        onValueChangeFinished = {
+                            if (prefs.shareOwnLocation) {
+                                LocationSharingService.start(context)
+                            }
+                        },
+                        valueRange = 30f..300f
+                    )
+                    val statusLine = when (val u = uploadStatus) {
+                        LocationUploadStatus.Disabled -> "Location publishing is turned off"
+                        LocationUploadStatus.WaitingForFix -> "Waiting for GPS/network fix..."
+                        LocationUploadStatus.Uploading -> "Uploading telemetry..."
+                        is LocationUploadStatus.Success -> "Last sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} (${GeoMath.formatCoordinates(u.latitude, u.longitude)})"
+                        is LocationUploadStatus.Failed -> "${u.code}: ${u.message}"
+                    }
+                    Text(
+                        statusLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (uploadStatus is LocationUploadStatus.Failed) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(onClick = viewModel::sendLocationNow) {
+                        Text("Send Location Now")
+                    }
+                    if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                AssistChip(
+                                    onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
+                                    label = { Text("Allow all the time") },
+                                    leadingIcon = { Icon(Icons.Outlined.MyLocation, null, Modifier.width(16.dp)) }
+                                )
+                            }
+                            if (!readiness.isBatteryUnrestricted) {
+                                AssistChip(
+                                    onClick = { BackgroundReadinessHelper.openBatteryOptimizationSettings(context) },
+                                    label = { Text("Unrestricted battery") },
+                                    leadingIcon = { Icon(Icons.Outlined.BatteryChargingFull, null, Modifier.width(16.dp)) }
+                                )
+                            }
+                        }
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "Background location & Unrestricted battery ready",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Appearance
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Palette, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Appearance & Units", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ThemeMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = prefs.themeMode == mode,
+                                onClick = { viewModel.setThemeMode(mode) },
+                                label = { Text(mode.name.lowercase().replaceFirstChar { it.uppercase() }) }
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Dynamic Material You colors", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                        Switch(checked = prefs.dynamicColors, onCheckedChange = viewModel::setDynamicColors)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        DistanceUnit.entries.forEach { unit ->
+                            FilterChip(
+                                selected = prefs.distanceUnit == unit,
+                                onClick = { viewModel.setDistanceUnit(unit) },
+                                label = { Text(if (unit == DistanceUnit.METRIC) "Metric (km)" else "Imperial (mi)") }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Dashboard Customization
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Dashboard Layout", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    val cfg = prefs.dashboardConfig
+                    ToggleRow("Show KPI summary cards", cfg.showKpiRow) {
+                        viewModel.updateDashboard(cfg.copy(showKpiRow = it))
+                    }
+                    ToggleRow("Show member highlights", cfg.showMemberHighlights) {
+                        viewModel.updateDashboard(cfg.copy(showMemberHighlights = it))
+                    }
+                    ToggleRow("Show recent alerts", cfg.showRecentAlerts) {
+                        viewModel.updateDashboard(cfg.copy(showRecentAlerts = it))
+                    }
+                    ToggleRow("Show quick action tiles", cfg.showQuickActions) {
+                        viewModel.updateDashboard(cfg.copy(showQuickActions = it))
+                    }
+                }
+            }
+        }
+
+        // Sync & Alert Rules
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.CloudSync, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Sync & Local Alert Rules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text("Background sync interval: ${prefs.syncIntervalMinutes} min", style = MaterialTheme.typography.bodySmall)
+                    Slider(
+                        value = prefs.syncIntervalMinutes.toFloat(),
+                        onValueChange = { viewModel.setSyncInterval(it.toInt()) },
+                        onValueChangeFinished = { CircleSyncWorker.schedule(context, prefs.syncIntervalMinutes) },
+                        valueRange = 15f..120f,
+                        steps = 6
+                    )
+                    val a = prefs.alertSettings
+                    ToggleRow("Local place arrival/departure alerts", a.placeAlertsEnabled) {
+                        viewModel.updateAlerts(a.copy(placeAlertsEnabled = it))
+                    }
+                    ToggleRow("Low battery alerts (${a.lowBatteryThresholdPercent}%)", a.lowBatteryEnabled) {
+                        viewModel.updateAlerts(a.copy(lowBatteryEnabled = it))
+                    }
+                    if (a.lowBatteryEnabled) {
+                        Slider(
+                            value = a.lowBatteryThresholdPercent.toFloat(),
+                            onValueChange = { viewModel.updateAlerts(a.copy(lowBatteryThresholdPercent = it.toInt())) },
+                            valueRange = 10f..35f
+                        )
+                    }
+                    ToggleRow("High speed alerts (${a.speedThresholdKmh} km/h)", a.speedAlertEnabled) {
+                        viewModel.updateAlerts(a.copy(speedAlertEnabled = it))
+                    }
+                    OutlinedButton(onClick = viewModel::syncNow) { Text("Run Sync Now") }
+                }
+            }
+        }
+
+        // Privacy & Storage
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Security, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Privacy, Storage & License", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text("Local history retention:", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(0 to "∞", 7 to "7d", 30 to "30d", 90 to "90d").forEach { (days, label) ->
+                            FilterChip(
+                                selected = prefs.localHistoryRetentionDays == days,
+                                onClick = { viewModel.setHistoryRetention(days) },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                    OutlinedButton(onClick = viewModel::clearLocalCache) {
+                        Icon(Icons.Outlined.DeleteOutline, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Clear Local Cache")
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "OpenCircle v0.1.0 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+
+    if (showConnectionSheet) {
+        ConnectionSetupSheet(
+            currentMode = prefs.providerMode,
+            currentCustomUrl = prefs.customBaseUrl,
+            maskedLife360Preview = viewModel.maskedLife360Preview(),
+            maskedCustomPreview = viewModel.maskedCustomPreview(),
+            onDismiss = { showConnectionSheet = false },
+            onSelectDemo = viewModel::useDemoMode,
+            onSaveLife360Token = viewModel::saveLife360Token,
+            onSaveCustomEndpoint = viewModel::saveCustomEndpoint,
+            onClearTokens = viewModel::clearAllTokens
+        )
+    }
+
+    if (showReadinessDialog) {
+        AlertDialog(
+            onDismissRequest = { showReadinessDialog = false },
+            title = { Text("Keep Location Sharing Reliable") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        "To keep sharing your location reliably when OpenCircle is closed or the screen is off:",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        Button(
+                            onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Allow Location All the Time")
+                        }
+                    } else {
+                        Text("✓ Background location allowed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    if (!readiness.isBatteryUnrestricted) {
+                        Button(
+                            onClick = { BackgroundReadinessHelper.openBatteryOptimizationSettings(context) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Set Battery to Unrestricted")
+                        }
+                    } else {
+                        Text("✓ Battery set to Unrestricted", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showReadinessDialog = false }) { Text("Done") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ToggleRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
