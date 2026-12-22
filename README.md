@@ -1,6 +1,7 @@
 # OpenCircle — Open-Source Android Alternative Client
 
 [![Android CI](https://github.com/Zeyrox77/OpenCircle/actions/workflows/android-ci.yml/badge.svg)](https://github.com/Zeyrox77/OpenCircle/actions/workflows/android-ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Zeyrox77/OpenCircle)](https://github.com/Zeyrox77/OpenCircle/releases/latest)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
 **OpenCircle** is an independent, ad-free, modular, open-source Android client engineered with **Kotlin, Jetpack Compose, Material 3, Room, DataStore, Hilt, Retrofit/OkHttp, Coil, WorkManager, Android Keystore, and osmdroid**.
@@ -44,6 +45,10 @@ See [LICENSE](LICENSE) for the notice and link to the official FSF text.
 - [SECURITY.md](SECURITY.md) — Encryption, TLS, log redaction, permission audit, and ethical/ToS boundaries.
 - [BUILD.md](BUILD.md) — Toolchain setup, Gradle CLI commands, Android Studio import, tests, and APK verification.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines and security policy.
+
+## Download
+
+Download the latest ready-to-install Android APK (plus SHA-256 checksum) from [GitHub Releases](https://github.com/Zeyrox77/OpenCircle/releases/latest). Requires Android 10+ (API 29+).
 
 ## Quick Start
 

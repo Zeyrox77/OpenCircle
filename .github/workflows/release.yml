@@ -1,0 +1,77 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests and assemble APK
+        run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Prepare APK, checksum, and release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          APK_NAME="OpenCircle-${TAG}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+          (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          CHECKSUM=$(cut -d' ' -f1 "dist/${APK_NAME}.sha256")
+          cat <<EOF > dist/release_notes.md
+          ## OpenCircle ${TAG}
+
+          **OpenCircle** is an independent, privacy-first, ad-free open-source Android client for Life360 and circle-based location sharing.
+
+          ### Highlights
+          - **In-App Sign-In**: Embedded official \`life360.com\` WebView login that captures your own session token, wipes WebView cookies/storage, and encrypts the token in Android Keystore (\`AES/GCM/NoPadding\`).
+          - **Two-Way Live Location Sharing**: Opt-in foreground location service (\`LocationSharingService\`) with persistent notification + Stop action, boot auto-resume, fast GPS/network/fused fix selection, and guided **Background Location ("Allow all the time")** and **Unrestricted Battery** setup dialogs.
+          - **Real Profile Pictures Everywhere**: HTTPS-normalized avatars loaded via Coil with status rings and initials fallback across Dashboard, Members, Member Detail, Map peek card, and circular map markers.
+          - **Keyless OpenStreetMap Maps**: Switchable **OpenStreetMap**, **OpenStreetMap Dark**, **Humanitarian**, and **OpenTopoMap** tiles with copyright attribution, geofence overlays, 48-hour history trails, auto-centering, and anti-overlap marker spacing.
+          - **Multi-Circle Reliability**: Room v2 composite primary keys \`(circleId, id)\` and atomic transactions prevent members in multiple circles from disappearing during sync.
+          - **Local Freedom & Privacy**: Unlimited local Places & Haversine geofencing (25 m exit hysteresis), local location history with GPX/JSON export, Home Screen widget, pull-to-refresh, foreground auto-refresh, and offline **Demo Mode** — zero ads, zero trackers, zero hardcoded secrets.
+
+          ### Requirements & Installation
+          1. Download \`${APK_NAME}\` below (Android **10 / API 29** or newer).
+          2. Allow installation from your browser or file manager if prompted, then install the APK.
+          3. For live background location sharing, tap **Share My Location** and complete the guided **Allow all the time** and **Unrestricted battery** setup steps.
+
+          ### Verification
+          - **File:** \`${APK_NAME}\`
+          - **SHA-256:** \`${CHECKSUM}\`
+
+          ### Important Note
+          Life360 does not provide an official public developer API. Direct API calls may be restricted or blocked by Cloudflare bot protection (\`HTTP 403\`) depending on network and account state. OpenCircle never extracts proprietary client secrets, never spoofs the official app's \`User-Agent\`, and never bypasses security controls. Fully offline **Demo Mode** works anytime without an account.
+          EOF
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          APK_NAME="OpenCircle-${TAG}.apk"
+          gh release create "${TAG}" \
+            "dist/${APK_NAME}" \
+            "dist/${APK_NAME}.sha256" \
+            --title "OpenCircle ${TAG}" \
+            --notes-file dist/release_notes.md \
+            --latest
