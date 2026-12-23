@@ -27,6 +27,7 @@ dependencies {
     api(project(":core"))
     implementation(project(":authentication"))
     implementation(project(":storage"))
+    implementation(libs.androidx.core.ktx)
     api(libs.retrofit.core)
     api(libs.retrofit.kotlinx.serialization)
     api(libs.okhttp.core)
@@ -35,4 +36,5 @@ dependencies {
     ksp(libs.hilt.compiler)
     testImplementation(libs.junit)
     testImplementation(libs.okhttp.mockwebserver)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

@@ -31,6 +31,7 @@ dependencies {
     api(project(":core"))
     implementation(project(":storage"))
     implementation(project(":authentication"))
+    implementation(project(":network"))
     implementation(project(":life360-adapter"))
     implementation(project(":location"))
     implementation(platform(libs.androidx.compose.bom))

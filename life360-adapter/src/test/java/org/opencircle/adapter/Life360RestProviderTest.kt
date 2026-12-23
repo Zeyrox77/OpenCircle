@@ -414,7 +414,7 @@ class Life360RestProviderTest {
         )
         val ceSource = gpi.getHeader("ce-source").orEmpty()
         assertTrue("Expected ce-source starting with /ANDROID/15/, got: $ceSource", ceSource.startsWith("/ANDROID/15/"))
-        assertTrue("Expected ce-source ending with /0.1.6, got: $ceSource", ceSource.endsWith("/0.1.6"))
+        assertTrue("Expected ce-source ending with /0.1.7, got: $ceSource", ceSource.endsWith("/0.1.7"))
         assertEquals("application/json", gpi.getHeader("Content-Type"))
 
         val gpiJson = Json.parseToJsonElement(gpi.body.readUtf8()).jsonObject

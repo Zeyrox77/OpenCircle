@@ -215,8 +215,39 @@ data class UserPreferences(
     val privacyConsentAccepted: Boolean = false,
     val shareOwnLocation: Boolean = false,
     val locationPublishIntervalSeconds: Int = 60,
-    val permissionsPrompted: Boolean = false
+    val permissionsPrompted: Boolean = false,
+    val autoCheckUpdates: Boolean = true
 )
+
+@Serializable
+data class AppUpdateInfo(
+    val tagName: String,
+    val versionName: String,
+    val title: String,
+    val releaseNotes: String,
+    val releaseUrl: String,
+    val publishedAtIso: String,
+    val apkName: String,
+    val apkDownloadUrl: String,
+    val apkSizeBytes: Long,
+    val sha256AssetUrl: String? = null
+)
+
+sealed interface UpdateCheckState {
+    data object Idle : UpdateCheckState
+    data object Checking : UpdateCheckState
+    data class UpToDate(val currentVersion: String, val checkedAtMillis: Long) : UpdateCheckState
+    data class UpdateAvailable(val update: AppUpdateInfo, val checkedAtMillis: Long) : UpdateCheckState
+    data class Error(val message: String, val attemptedAtMillis: Long) : UpdateCheckState
+}
+
+sealed interface UpdateDownloadState {
+    data object Idle : UpdateDownloadState
+    data class Downloading(val bytesRead: Long, val totalBytes: Long) : UpdateDownloadState
+    data object VerifyingChecksum : UpdateDownloadState
+    data class ReadyToInstall(val apkFilePath: String, val sha256Verified: Boolean) : UpdateDownloadState
+    data class Failed(val message: String) : UpdateDownloadState
+}
 
 sealed interface TimelineEvent {
     val id: String

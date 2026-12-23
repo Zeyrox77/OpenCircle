@@ -1059,6 +1059,8 @@ fun LocationHistoryScreen(
                                     isLast = isLast,
                                     resolvedAddresses = state.resolvedAddresses,
                                     distanceUnit = state.distanceUnit,
+                                    mapStyle = state.mapStyle,
+                                    themeMode = state.themeMode,
                                     timeFormat = timeOnlyFormat,
                                     onInspectEvent = { selectedEvent = event }
                                 )
@@ -1180,6 +1182,8 @@ private fun TimelineEventRow(
     isLast: Boolean,
     resolvedAddresses: Map<String, String>,
     distanceUnit: DistanceUnit,
+    mapStyle: MapStyle,
+    themeMode: ThemeMode,
     timeFormat: SimpleDateFormat,
     onInspectEvent: () -> Unit
 ) {
@@ -1241,7 +1245,7 @@ private fun TimelineEventRow(
         ) {
             when (event) {
                 is TimelineEvent.Stay -> StayCard(event, resolvedAddresses, timeFormat, onInspectEvent)
-                is TimelineEvent.Trip -> TripCard(event, resolvedAddresses, distanceUnit, timeFormat, onInspectEvent)
+                is TimelineEvent.Trip -> TripCard(event, resolvedAddresses, distanceUnit, mapStyle, themeMode, timeFormat, onInspectEvent)
             }
         }
     }
@@ -1326,6 +1330,8 @@ private fun TripCard(
     trip: TimelineEvent.Trip,
     resolvedAddresses: Map<String, String>,
     distanceUnit: DistanceUnit,
+    mapStyle: MapStyle,
+    themeMode: ThemeMode,
     timeFormat: SimpleDateFormat,
     onInspectEvent: () -> Unit
 ) {
@@ -1382,9 +1388,11 @@ private fun TripCard(
             TripRouteMiniPreview(
                 trip = trip,
                 accentColor = accent,
+                mapStyle = mapStyle,
+                themeMode = themeMode,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(88.dp)
+                    .height(132.dp)
             )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),

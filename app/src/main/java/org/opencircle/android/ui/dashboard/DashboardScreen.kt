@@ -44,6 +44,7 @@ import androidx.compose.material.icons.outlined.Place
 import androidx.compose.material.icons.outlined.Science
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Badge
@@ -104,10 +105,15 @@ import org.opencircle.core.model.MotionMode
 import org.opencircle.core.model.ProviderMode
 import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.core.model.SyncStatus
+import org.opencircle.core.model.AppUpdateInfo
+import org.opencircle.core.model.UpdateCheckState
+import org.opencircle.core.model.UpdateDownloadState
 import org.opencircle.location.sharing.BackgroundReadinessHelper
 import org.opencircle.location.sharing.LocationSharingService
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.members.MemberListCard
+import org.opencircle.network.update.AppUpdateManager
+import org.opencircle.settings.UpdateAvailableDialog
 import org.opencircle.storage.db.CircleDao
 import org.opencircle.storage.db.MemberDao
 import org.opencircle.storage.db.NotificationDao
@@ -144,8 +150,14 @@ class DashboardViewModel @Inject constructor(
     placeDao: PlaceDao,
     notificationDao: NotificationDao,
     private val preferencesRepository: UserPreferencesRepository,
-    private val syncCoordinator: CircleSyncCoordinator
+    private val syncCoordinator: CircleSyncCoordinator,
+    private val updateManager: AppUpdateManager
 ) : ViewModel() {
+
+    val updateCheckState: StateFlow<UpdateCheckState> = updateManager.checkState
+    val updateDownloadState: StateFlow<UpdateDownloadState> = updateManager.downloadState
+    val dismissedUpdateTag: StateFlow<String?> = updateManager.dismissedTag
+    val installedVersionName: String get() = updateManager.installedVersionName()
 
     private val signedInUserId = MutableStateFlow<String?>(null)
 
@@ -236,6 +248,19 @@ class DashboardViewModel @Inject constructor(
     fun markPermissionsPrompted() {
         viewModelScope.launch { preferencesRepository.setPermissionsPrompted(true) }
     }
+
+    fun downloadUpdate(update: AppUpdateInfo) {
+        viewModelScope.launch { updateManager.downloadUpdate(update) }
+    }
+
+    fun dismissUpdateBanner(tagName: String) {
+        viewModelScope.launch { updateManager.dismissUpdate(tagName) }
+    }
+
+    fun resetUpdateDownload() = updateManager.resetDownloadState()
+    fun canInstallPackages(): Boolean = updateManager.canInstallPackages()
+    fun createInstallApkIntent(file: java.io.File): android.content.Intent = updateManager.createInstallApkIntent(file)
+    fun createUnknownSourcesSettingsIntent(): android.content.Intent = updateManager.createUnknownSourcesSettingsIntent()
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -252,6 +277,9 @@ fun DashboardScreen(
     viewModel: DashboardViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+    val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
+    val dismissedUpdateTag by viewModel.dismissedUpdateTag.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -259,6 +287,7 @@ fun DashboardScreen(
     var showCircleMenu by remember { mutableStateOf(false) }
     var showReadinessDialog by remember { mutableStateOf(false) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
     var enableSharingAfterPrompt by remember { mutableStateOf(false) }
     var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
     var refreshJob by remember { mutableStateOf<Job?>(null) }
@@ -431,6 +460,50 @@ fun DashboardScreen(
                         SyncStatus.Idle -> "Ready • Live ${state.foregroundSyncSeconds}s"
                     }
                     Text(syncLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+
+            // GitHub Release Update Banner (shown automatically when a newer release exists)
+            val availableUpdate = (updateCheckState as? UpdateCheckState.UpdateAvailable)?.update
+            if (availableUpdate != null && dismissedUpdateTag != availableUpdate.tagName) {
+                item(key = "update_banner_${availableUpdate.tagName}") {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Outlined.SystemUpdate,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Update Available: ${availableUpdate.tagName}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer
+                                )
+                                Text(
+                                    "New GitHub release ready to download & install",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
+                                )
+                            }
+                            TextButton(onClick = { viewModel.dismissUpdateBanner(availableUpdate.tagName) }) {
+                                Text("Later")
+                            }
+                            Button(onClick = { showUpdateDialog = true }) {
+                                Text("Update")
+                            }
+                        }
+                    }
                 }
             }
 
@@ -723,7 +796,7 @@ fun DashboardScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.6 Location Sync Report")
+                appendLine("OpenCircle v0.1.7 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -840,6 +913,25 @@ fun DashboardScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showReadinessDialog = false }) { Text("Done") }
+            }
+        )
+    }
+
+    val dialogUpdate = (updateCheckState as? UpdateCheckState.UpdateAvailable)?.update
+    if (showUpdateDialog && dialogUpdate != null) {
+        UpdateAvailableDialog(
+            currentVersion = viewModel.installedVersionName,
+            update = dialogUpdate,
+            downloadState = updateDownloadState,
+            canInstallPackages = viewModel::canInstallPackages,
+            onStartDownload = { viewModel.downloadUpdate(dialogUpdate) },
+            onCreateInstallIntent = viewModel::createInstallApkIntent,
+            onCreateUnknownSourcesIntent = viewModel::createUnknownSourcesSettingsIntent,
+            onDismiss = {
+                showUpdateDialog = false
+                if (updateDownloadState is UpdateDownloadState.Failed) {
+                    viewModel.resetUpdateDownload()
+                }
             }
         )
     }

@@ -64,6 +64,7 @@ import org.opencircle.maps.MapScreen
 import org.opencircle.members.LocationHistoryScreen
 import org.opencircle.members.MemberDetailScreen
 import org.opencircle.members.MembersScreen
+import org.opencircle.network.update.AppUpdateManager
 import org.opencircle.notifications.ui.NotificationsScreen
 import org.opencircle.settings.SettingsScreen
 import org.opencircle.storage.prefs.UserPreferencesRepository
@@ -103,6 +104,9 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var syncCoordinator: CircleSyncCoordinator
 
+    @Inject
+    lateinit var updateManager: AppUpdateManager
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -131,6 +135,7 @@ class MainActivity : ComponentActivity() {
                         else -> {
                             OpenCircleRootNav(
                                 syncCoordinator = syncCoordinator,
+                                updateManager = updateManager,
                                 prefs = prefs
                             )
                         }
@@ -220,6 +225,7 @@ private fun navigateToTopLevelTab(navController: NavHostController, route: Strin
 @Composable
 private fun OpenCircleRootNav(
     syncCoordinator: CircleSyncCoordinator,
+    updateManager: AppUpdateManager,
     prefs: UserPreferences
 ) {
     val navController = rememberNavController()
@@ -229,6 +235,11 @@ private fun OpenCircleRootNav(
     val currentRoute = backStack?.destination?.route
     val latestRoute by rememberUpdatedState(currentRoute)
     val latestPrefs by rememberUpdatedState(prefs)
+
+    // Best-practice automatic GitHub Release update check (respects 4h cooldown & user toggle)
+    LaunchedEffect(Unit) {
+        updateManager.checkForUpdates(force = false)
+    }
 
     // Ensure foreground sharing service is running when the user returns to the app
     LaunchedEffect(lifecycleOwner, prefs.shareOwnLocation) {

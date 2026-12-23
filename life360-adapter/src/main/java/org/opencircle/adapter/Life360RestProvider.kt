@@ -680,7 +680,7 @@ class Life360RestProvider(
     }
 
     companion object {
-        private const val APP_VERSION = "0.1.6"
+        private const val APP_VERSION = "0.1.7"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val JSON_EXACT_MEDIA_TYPE = "application/json".toMediaType()
         private val ISO_UTC_MILLIS: DateTimeFormatter =

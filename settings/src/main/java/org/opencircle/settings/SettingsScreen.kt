@@ -34,11 +34,13 @@ import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -79,6 +81,7 @@ import org.opencircle.authentication.store.SecureCredentialStore
 import org.opencircle.authentication.ui.ConnectionSetupSheet
 import org.opencircle.core.geo.GeoMath
 import org.opencircle.core.model.AlertSettings
+import org.opencircle.core.model.AppUpdateInfo
 import org.opencircle.core.model.DashboardConfig
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.LocationUploadStatus
@@ -86,12 +89,15 @@ import org.opencircle.core.model.MotionMode
 import org.opencircle.core.model.ProviderMode
 import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.core.model.ThemeMode
+import org.opencircle.core.model.UpdateCheckState
+import org.opencircle.core.model.UpdateDownloadState
 import org.opencircle.core.model.UserPreferences
 import org.opencircle.core.result.AppResult
 import org.opencircle.location.sharing.BackgroundReadinessHelper
 import org.opencircle.location.sharing.LocationSharingService
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.location.sync.CircleSyncWorker
+import org.opencircle.network.update.AppUpdateManager
 import org.opencircle.storage.db.CircleDao
 import org.opencircle.storage.db.LocationHistoryDao
 import org.opencircle.storage.db.MemberDao
@@ -110,13 +116,34 @@ class SettingsViewModel @Inject constructor(
     private val memberDao: MemberDao,
     private val placeDao: PlaceDao,
     private val historyDao: LocationHistoryDao,
-    private val notificationDao: NotificationDao
+    private val notificationDao: NotificationDao,
+    private val updateManager: AppUpdateManager
 ) : ViewModel() {
     val preferences: StateFlow<UserPreferences> = preferencesRepository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
     val locationUploadStatus: StateFlow<LocationUploadStatus> = syncCoordinator.locationUploadStatus
     val motionMode: StateFlow<MotionMode> = syncCoordinator.motionMode
+    val updateCheckState: StateFlow<UpdateCheckState> = updateManager.checkState
+    val updateDownloadState: StateFlow<UpdateDownloadState> = updateManager.downloadState
+    val installedVersionName: String get() = updateManager.installedVersionName()
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setAutoCheckUpdates(enabled) }
+    }
+
+    fun checkForUpdatesNow() {
+        viewModelScope.launch { updateManager.checkForUpdates(force = true) }
+    }
+
+    fun downloadUpdate(update: AppUpdateInfo) {
+        viewModelScope.launch { updateManager.downloadUpdate(update) }
+    }
+
+    fun resetUpdateDownload() = updateManager.resetDownloadState()
+    fun canInstallPackages(): Boolean = updateManager.canInstallPackages()
+    fun createInstallApkIntent(file: java.io.File): android.content.Intent = updateManager.createInstallApkIntent(file)
+    fun createUnknownSourcesSettingsIntent(): android.content.Intent = updateManager.createUnknownSourcesSettingsIntent()
 
     fun maskedLife360Preview(): String? = credentialStore.maskedLife360Preview()
     fun maskedCustomPreview(): String? = credentialStore.maskedCustomPreview()
@@ -213,6 +240,8 @@ fun SettingsScreen(
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val uploadStatus by viewModel.locationUploadStatus.collectAsStateWithLifecycle()
     val motionMode by viewModel.motionMode.collectAsStateWithLifecycle()
+    val updateCheckState by viewModel.updateCheckState.collectAsStateWithLifecycle()
+    val updateDownloadState by viewModel.updateDownloadState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -222,6 +251,7 @@ fun SettingsScreen(
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
     var showSignOutConfirm by remember { mutableStateOf(false) }
     var showClearCacheConfirm by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
     var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
     var refreshJob by remember { mutableStateOf<Job?>(null) }
@@ -607,6 +637,64 @@ fun SettingsScreen(
             }
         }
 
+        // App Updates (GitHub Releases)
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.SystemUpdate, null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("App Updates", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text(
+                        "Current version: v${viewModel.installedVersionName}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    ToggleRow("Automatically check for GitHub updates", prefs.autoCheckUpdates) {
+                        viewModel.setAutoCheckUpdates(it)
+                    }
+                    val updateStatusText = when (val s = updateCheckState) {
+                        UpdateCheckState.Idle -> "Checks GitHub Releases automatically every 4 hours"
+                        UpdateCheckState.Checking -> "Checking GitHub Releases…"
+                        is UpdateCheckState.UpToDate -> "You're up to date (v${s.currentVersion})"
+                        is UpdateCheckState.UpdateAvailable -> "Update available: ${s.update.tagName}"
+                        is UpdateCheckState.Error -> s.message
+                    }
+                    val updateStatusColor = when (updateCheckState) {
+                        is UpdateCheckState.UpdateAvailable -> MaterialTheme.colorScheme.primary
+                        is UpdateCheckState.Error -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Text(updateStatusText, style = MaterialTheme.typography.bodySmall, color = updateStatusColor)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            enabled = updateCheckState !is UpdateCheckState.Checking,
+                            onClick = viewModel::checkForUpdatesNow
+                        ) {
+                            if (updateCheckState is UpdateCheckState.Checking) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.width(16.dp).height(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text("Check for Updates")
+                        }
+                        val avail = (updateCheckState as? UpdateCheckState.UpdateAvailable)?.update
+                        if (avail != null) {
+                            Button(onClick = { showUpdateDialog = true }) {
+                                Text("Update to ${avail.tagName}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Data & Storage
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
@@ -645,7 +733,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    "OpenCircle v0.1.6 • GPL-3.0 Open Source",
+                    "OpenCircle v0.1.7 • GPL-3.0 Open Source",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -677,7 +765,7 @@ fun SettingsScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.6 Location Sync Report")
+                appendLine("OpenCircle v0.1.7 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -839,6 +927,25 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showReadinessDialog = false }) { Text("Done") }
+            }
+        )
+    }
+
+    val dialogUpdate = (updateCheckState as? UpdateCheckState.UpdateAvailable)?.update
+    if (showUpdateDialog && dialogUpdate != null) {
+        UpdateAvailableDialog(
+            currentVersion = viewModel.installedVersionName,
+            update = dialogUpdate,
+            downloadState = updateDownloadState,
+            canInstallPackages = viewModel::canInstallPackages,
+            onStartDownload = { viewModel.downloadUpdate(dialogUpdate) },
+            onCreateInstallIntent = viewModel::createInstallApkIntent,
+            onCreateUnknownSourcesIntent = viewModel::createUnknownSourcesSettingsIntent,
+            onDismiss = {
+                showUpdateDialog = false
+                if (updateDownloadState is UpdateDownloadState.Failed) {
+                    viewModel.resetUpdateDownload()
+                }
             }
         )
     }

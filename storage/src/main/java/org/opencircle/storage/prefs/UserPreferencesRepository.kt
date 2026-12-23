@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -63,6 +64,9 @@ class UserPreferencesRepository @Inject constructor(
         val SIGNED_IN_USER_ID = stringPreferencesKey("signed_in_user_id")
         val REGISTERED_DEVICE_MARKER = stringPreferencesKey("registered_device_marker")
         val PERMISSIONS_PROMPTED = booleanPreferencesKey("permissions_prompted")
+        val AUTO_CHECK_UPDATES = booleanPreferencesKey("auto_check_updates")
+        val LAST_UPDATE_CHECK_MILLIS = longPreferencesKey("last_update_check_millis")
+        val DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.userPreferencesDataStore.data.map { prefs ->
@@ -104,7 +108,8 @@ class UserPreferencesRepository @Inject constructor(
             privacyConsentAccepted = prefs[Keys.PRIVACY_CONSENT] ?: false,
             shareOwnLocation = prefs[Keys.SHARE_OWN_LOCATION] ?: false,
             locationPublishIntervalSeconds = (prefs[Keys.LOCATION_PUBLISH_INTERVAL_SEC] ?: 60).coerceIn(30, 300),
-            permissionsPrompted = prefs[Keys.PERMISSIONS_PROMPTED] ?: false
+            permissionsPrompted = prefs[Keys.PERMISSIONS_PROMPTED] ?: false,
+            autoCheckUpdates = prefs[Keys.AUTO_CHECK_UPDATES] ?: true
         )
     }
 
@@ -238,5 +243,27 @@ class UserPreferencesRepository @Inject constructor(
 
     suspend fun setPermissionsPrompted(prompted: Boolean) {
         context.userPreferencesDataStore.edit { it[Keys.PERMISSIONS_PROMPTED] = prompted }
+    }
+
+    suspend fun setAutoCheckUpdates(enabled: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.AUTO_CHECK_UPDATES] = enabled }
+    }
+
+    suspend fun getLastUpdateCheckMillis(): Long =
+        context.userPreferencesDataStore.data.first()[Keys.LAST_UPDATE_CHECK_MILLIS] ?: 0L
+
+    suspend fun setLastUpdateCheckMillis(millis: Long) {
+        context.userPreferencesDataStore.edit { it[Keys.LAST_UPDATE_CHECK_MILLIS] = millis }
+    }
+
+    suspend fun getDismissedUpdateVersion(): String? =
+        context.userPreferencesDataStore.data.first()[Keys.DISMISSED_UPDATE_VERSION]?.takeIf { it.isNotBlank() }
+
+    suspend fun setDismissedUpdateVersion(tagName: String) {
+        context.userPreferencesDataStore.edit { it[Keys.DISMISSED_UPDATE_VERSION] = tagName.trim() }
+    }
+
+    suspend fun clearDismissedUpdateVersion() {
+        context.userPreferencesDataStore.edit { it.remove(Keys.DISMISSED_UPDATE_VERSION) }
     }
 }

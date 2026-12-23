@@ -15,6 +15,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -46,19 +47,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -66,6 +76,14 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import org.opencircle.core.geo.GeoMath
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.MapStyle
@@ -87,26 +105,161 @@ import org.osmdroid.views.overlay.TilesOverlay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.roundToInt
+import kotlin.math.tan
 
 private val StartPinColor = Color(0xFF16A34A)
 private val EndPinColor = Color(0xFFDC2626)
 private val DriveColor = Color(0xFF2563EB)
 private val WalkColor = Color(0xFF0D9488)
+private val DarkMapColorFilter = ColorFilter.colorMatrix(
+    ColorMatrix(
+        floatArrayOf(
+            -1f, 0f, 0f, 0f, 255f,
+            0f, -1f, 0f, 0f, 255f,
+            0f, 0f, -1f, 0f, 255f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+)
+
+internal data class TileCoord(
+    val zoom: Int,
+    val urlX: Int,
+    val urlY: Int,
+    val drawX: Int,
+    val drawY: Int
+)
+
+internal data class TileViewport(
+    val zoom: Int,
+    val tilePx: Float,
+    val originX: Double,
+    val originY: Double,
+    val tiles: List<TileCoord>
+)
+
+internal object SlippyMapProjection {
+    private const val MIN_LAT = -85.0511
+    private const val MAX_LAT = 85.0511
+
+    fun lonToWorldX(lon: Double, zoom: Int, tilePx: Float): Double {
+        val n = (1 shl zoom).toDouble()
+        return ((lon + 180.0) / 360.0) * n * tilePx
+    }
+
+    fun latToWorldY(lat: Double, zoom: Int, tilePx: Float): Double {
+        val clamped = lat.coerceIn(MIN_LAT, MAX_LAT)
+        val latRad = Math.toRadians(clamped)
+        val n = (1 shl zoom).toDouble()
+        val merc = ln(tan(latRad) + 1.0 / cos(latRad))
+        return (1.0 - merc / PI) / 2.0 * n * tilePx
+    }
+
+    fun computeViewport(
+        coords: List<Pair<Double, Double>>,
+        widthPx: Float,
+        heightPx: Float,
+        tilePx: Float,
+        padX: Float,
+        padY: Float,
+        maxZoom: Int = 16,
+        minZoom: Int = 10
+    ): TileViewport {
+        val safeW = widthPx.coerceAtLeast(1f)
+        val safeH = heightPx.coerceAtLeast(1f)
+        val safeTilePx = tilePx.coerceAtLeast(32f)
+        val availW = (safeW - padX * 2f).coerceAtLeast(16f).toDouble()
+        val availH = (safeH - padY * 2f).coerceAtLeast(16f).toDouble()
+
+        val minLat = coords.minOfOrNull { it.first } ?: 48.1351
+        val maxLat = coords.maxOfOrNull { it.first } ?: 48.1351
+        val minLon = coords.minOfOrNull { it.second } ?: 11.5820
+        val maxLon = coords.maxOfOrNull { it.second } ?: 11.5820
+
+        var chosenZoom = minZoom
+        for (z in maxZoom downTo minZoom) {
+            val x1 = lonToWorldX(minLon, z, safeTilePx)
+            val x2 = lonToWorldX(maxLon, z, safeTilePx)
+            val y1 = latToWorldY(maxLat, z, safeTilePx)
+            val y2 = latToWorldY(minLat, z, safeTilePx)
+            val spanX = kotlin.math.abs(x2 - x1)
+            val spanY = kotlin.math.abs(y2 - y1)
+            if (spanX <= availW && spanY <= availH) {
+                chosenZoom = z
+                break
+            }
+        }
+
+        val centerX = (lonToWorldX(minLon, chosenZoom, safeTilePx) + lonToWorldX(maxLon, chosenZoom, safeTilePx)) / 2.0
+        val centerY = (latToWorldY(minLat, chosenZoom, safeTilePx) + latToWorldY(maxLat, chosenZoom, safeTilePx)) / 2.0
+        val originX = centerX - safeW / 2.0
+        val originY = centerY - safeH / 2.0
+
+        val n = 1 shl chosenZoom
+        val minTx = floor(originX / safeTilePx).toInt()
+        val maxTx = floor((originX + safeW - 0.01) / safeTilePx).toInt()
+        val minTy = floor(originY / safeTilePx).toInt().coerceAtLeast(0)
+        val maxTy = floor((originY + safeH - 0.01) / safeTilePx).toInt().coerceAtMost(n - 1)
+
+        val tiles = ArrayList<TileCoord>()
+        for (ty in minTy..maxTy) {
+            for (tx in minTx..maxTx) {
+                if (tiles.size >= 16) break
+                val wrappedX = ((tx % n) + n) % n
+                tiles.add(TileCoord(chosenZoom, wrappedX, ty, tx, ty))
+            }
+        }
+        return TileViewport(
+            zoom = chosenZoom,
+            tilePx = safeTilePx,
+            originX = originX,
+            originY = originY,
+            tiles = tiles
+        )
+    }
+}
+
+private fun miniPreviewTileUrl(style: MapStyle, tile: TileCoord): String = when (style) {
+    MapStyle.OSM_AUTO, MapStyle.OSM_STANDARD, MapStyle.OSM_DARK ->
+        "https://tile.openstreetmap.org/${tile.zoom}/${tile.urlX}/${tile.urlY}.png"
+    MapStyle.OSM_HUMANITARIAN ->
+        "https://a.tile.openstreetmap.fr/hot/${tile.zoom}/${tile.urlX}/${tile.urlY}.png"
+    MapStyle.OPEN_TOPO ->
+        "https://a.tile.opentopomap.org/${tile.zoom}/${tile.urlX}/${tile.urlY}.png"
+}
 
 /**
- * Lightweight, offline Compose Canvas mini-preview showing the exact shape of a trip route
- * directly inside each Timeline Trip card at 60 FPS with zero map-tile overhead.
+ * Lightweight, cached OpenStreetMap tile-mosaic preview showing real streets underneath
+ * each Timeline Trip route at 60 FPS with zero heavyweight MapView instances inside LazyColumn.
  */
 @Composable
 fun TripRouteMiniPreview(
     trip: TimelineEvent.Trip,
     accentColor: Color,
+    mapStyle: MapStyle = MapStyle.OSM_AUTO,
+    themeMode: ThemeMode = ThemeMode.SYSTEM,
     modifier: Modifier = Modifier
 ) {
-    val bgColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val isSystemDark = isSystemInDarkTheme()
+    val isAppDark = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemDark
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+    val effectiveDarkTiles = mapStyle == MapStyle.OSM_DARK ||
+        (mapStyle == MapStyle.OSM_AUTO && isAppDark)
+
+    val bgColor = if (effectiveDarkTiles) Color(0xFF1E293B) else MaterialTheme.colorScheme.surfaceContainerHighest
     val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
-    val badgeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
+    val badgeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f)
     val badgeFg = MaterialTheme.colorScheme.onSurface
 
     val coords = remember(trip.id, trip.points) {
@@ -120,17 +273,65 @@ fun TripRouteMiniPreview(
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(bgColor)
     ) {
+        val widthPx = with(density) { maxWidth.toPx() }
+        val heightPx = with(density) { maxHeight.toPx() }
+        val tilePx = with(density) { 180.dp.toPx() }
+        val padX = with(density) { 26.dp.toPx() }
+        val padY = with(density) { 22.dp.toPx() }
+
+        val viewport = remember(trip.id, coords, widthPx, heightPx, mapStyle) {
+            SlippyMapProjection.computeViewport(
+                coords = coords,
+                widthPx = widthPx,
+                heightPx = heightPx,
+                tilePx = tilePx,
+                padX = padX,
+                padY = padY,
+                maxZoom = 16
+            )
+        }
+
+        val loadedTiles = remember(viewport, mapStyle) { mutableStateMapOf<TileCoord, ImageBitmap>() }
+        val imageLoader = context.imageLoader
+
+        LaunchedEffect(viewport, mapStyle) {
+            if (widthPx <= 0f || heightPx <= 0f) return@LaunchedEffect
+            coroutineScope {
+                viewport.tiles.map { tile ->
+                    async(Dispatchers.IO) {
+                        val url = miniPreviewTileUrl(mapStyle, tile)
+                        val req = ImageRequest.Builder(context)
+                            .data(url)
+                            .addHeader("User-Agent", "OpenCircle-Android/0.1.7 (+https://opencircle.org)")
+                            .allowHardware(false)
+                            .build()
+                        val bmp = runCatching {
+                            val res = imageLoader.execute(req)
+                            (res as? SuccessResult)?.drawable?.let { drawable ->
+                                (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap?.asImageBitmap()
+                            }
+                        }.getOrNull()
+                        if (bmp != null) {
+                            withContext(Dispatchers.Main) {
+                                loadedTiles[tile] = bmp
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
+        }
+
         ComposeCanvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
             if (w <= 0f || h <= 0f) return@ComposeCanvas
 
-            // Subtle map-style grid lines
+            // 1. Subtle fallback grid (visible while tiles stream in or offline)
             val gridStepX = w / 5f
             val gridStepY = h / 3f
             for (i in 1..4) {
@@ -140,40 +341,30 @@ fun TripRouteMiniPreview(
                 drawLine(gridColor, Offset(0f, gridStepY * j), Offset(w, gridStepY * j), strokeWidth = 1f)
             }
 
-            if (coords.isEmpty()) return@ComposeCanvas
-
-            val midLat = coords.map { it.first }.average()
-            val cosLat = cos(Math.toRadians(midLat)).coerceAtLeast(0.2)
-
-            val xs = coords.map { it.second * cosLat }
-            val ys = coords.map { it.first }
-            val minX = xs.minOrNull() ?: 0.0
-            val maxX = xs.maxOrNull() ?: 0.0
-            val minY = ys.minOrNull() ?: 0.0
-            val maxY = ys.maxOrNull() ?: 0.0
-
-            val spanX = (maxX - minX).coerceAtLeast(1e-6)
-            val spanY = (maxY - minY).coerceAtLeast(1e-6)
-
-            val padX = 24.dp.toPx()
-            val padY = 16.dp.toPx()
-            val availW = (w - padX * 2f).coerceAtLeast(10f)
-            val availH = (h - padY * 2f).coerceAtLeast(10f)
-            val scale = minOf(availW / spanX, availH / spanY)
-
-            val drawnW = (spanX * scale).toFloat()
-            val drawnH = (spanY * scale).toFloat()
-            val offsetX = (w - drawnW) / 2f
-            val offsetY = (h - drawnH) / 2f
-
-            fun toOffset(index: Int): Offset {
-                val x = offsetX + ((xs[index] - minX) * scale).toFloat()
-                // Latitude increases upward while Canvas Y increases downward
-                val y = offsetY + drawnH - ((ys[index] - minY) * scale).toFloat()
-                return Offset(x, y)
+            // 2. Real OpenStreetMap tiles projected cleanly
+            val drawTileSize = IntSize(ceil(viewport.tilePx).toInt() + 1, ceil(viewport.tilePx).toInt() + 1)
+            for (tile in viewport.tiles) {
+                val img = loadedTiles[tile] ?: continue
+                val dstX = (tile.drawX * viewport.tilePx - viewport.originX).roundToInt()
+                val dstY = (tile.drawY * viewport.tilePx - viewport.originY).roundToInt()
+                drawImage(
+                    image = img,
+                    dstOffset = IntOffset(dstX, dstY),
+                    dstSize = drawTileSize,
+                    colorFilter = if (effectiveDarkTiles) DarkMapColorFilter else null
+                )
             }
 
-            val offsets = coords.indices.map(::toOffset)
+            if (coords.isEmpty()) return@ComposeCanvas
+
+            // 3. Pixel-exact route projection onto the same Web Mercator grid
+            val offsets = coords.map { (lat, lon) ->
+                Offset(
+                    x = (SlippyMapProjection.lonToWorldX(lon, viewport.zoom, viewport.tilePx) - viewport.originX).toFloat(),
+                    y = (SlippyMapProjection.latToWorldY(lat, viewport.zoom, viewport.tilePx) - viewport.originY).toFloat()
+                )
+            }
+
             if (offsets.size >= 2) {
                 val path = Path().apply {
                     moveTo(offsets.first().x, offsets.first().y)
@@ -181,17 +372,16 @@ fun TripRouteMiniPreview(
                         lineTo(offsets[i].x, offsets[i].y)
                     }
                 }
-                // Soft outer casing for crisp readability
                 drawPath(
                     path = path,
-                    color = Color.White.copy(alpha = 0.65f),
-                    style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                    color = Color.White.copy(alpha = 0.85f),
+                    style = Stroke(width = 6.5.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
                 drawPath(
                     path = path,
                     color = accentColor,
                     style = Stroke(
-                        width = 3.5.dp.toPx(),
+                        width = 3.8.dp.toPx(),
                         cap = StrokeCap.Round,
                         join = StrokeJoin.Round,
                         pathEffect = if (trip.isApproximate) {
@@ -203,12 +393,27 @@ fun TripRouteMiniPreview(
 
             val startPt = offsets.first()
             val endPt = offsets.last()
-            val outerR = 6.5.dp.toPx()
-            val innerR = 4.2.dp.toPx()
+            val outerR = 7.dp.toPx()
+            val innerR = 4.6.dp.toPx()
             drawCircle(Color.White, radius = outerR, center = startPt)
             drawCircle(StartPinColor, radius = innerR, center = startPt)
             drawCircle(Color.White, radius = outerR, center = endPt)
             drawCircle(EndPinColor, radius = innerR, center = endPt)
+        }
+
+        Surface(
+            color = badgeBg,
+            shape = RoundedCornerShape(6.dp),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(6.dp)
+        ) {
+            Text(
+                text = "© OSM",
+                style = MaterialTheme.typography.labelSmall,
+                color = badgeFg.copy(alpha = 0.78f),
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+            )
         }
 
         Surface(
@@ -219,7 +424,7 @@ fun TripRouteMiniPreview(
                 .padding(6.dp)
         ) {
             Text(
-                text = if (trip.isApproximate) "Direct • Tap for map" else "View route",
+                text = if (trip.isApproximate) "Direct • Tap for map" else "Tap for map",
                 style = MaterialTheme.typography.labelSmall,
                 color = badgeFg,
                 fontWeight = FontWeight.Medium,
