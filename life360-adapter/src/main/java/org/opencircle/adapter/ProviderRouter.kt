@@ -43,7 +43,8 @@ class ProviderRouter @Inject constructor(
                 apiService = defaultLife360ApiService,
                 tokenProvider = { authRepository.getActiveTokenForMode(ProviderMode.LIFE360_TOKEN) },
                 providerMode = ProviderMode.LIFE360_TOKEN,
-                requireToken = true
+                requireToken = true,
+                deviceIdProvider = { preferencesRepository.getOrCreateDeviceId() }
             )
             ProviderMode.CUSTOM_ENDPOINT -> {
                 val url = prefs.customBaseUrl.trim()
@@ -58,7 +59,8 @@ class ProviderRouter @Inject constructor(
                     apiService = service,
                     tokenProvider = { authRepository.getActiveTokenForMode(ProviderMode.CUSTOM_ENDPOINT) },
                     providerMode = ProviderMode.CUSTOM_ENDPOINT,
-                    requireToken = false
+                    requireToken = false,
+                    deviceIdProvider = { preferencesRepository.getOrCreateDeviceId() }
                 )
             }
         }

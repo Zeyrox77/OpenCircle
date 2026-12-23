@@ -105,7 +105,10 @@ class DemoCircleDataProvider @Inject constructor(
                         longitude = publishedSelf?.longitude ?: 11.5685,
                         accuracyMeters = publishedSelf?.accuracyMeters ?: 8f,
                         speedMetersPerSecond = publishedSelf?.speedMetersPerSecond ?: 0f,
-                        addressLine = if (publishedSelf != null) "Live GPS (Demo)" else "Midtown District, Demo City",
+                        addressLine = publishedSelf?.let {
+                            val tag = if (it.isMock) "${it.provider.uppercase()} Mock" else it.provider.uppercase()
+                            "Live $tag (Demo)"
+                        } ?: "Midtown District, Demo City",
                         placeName = if (publishedSelf != null) null else "Tech Hub Office",
                         isDriving = (publishedSelf?.speedMetersPerSecond ?: 0f) >= 4f,
                         sinceTimestampMillis = publishedSelf?.timestampMillis ?: (now - 2 * 3600_000L),

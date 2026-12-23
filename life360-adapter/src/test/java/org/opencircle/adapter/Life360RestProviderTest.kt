@@ -2,6 +2,9 @@ package org.opencircle.adapter
 
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.double
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -32,7 +35,12 @@ class Life360RestProviderTest {
             .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
             .build()
             .create(Life360ApiService::class.java)
-        provider = Life360RestProvider(apiService = api, tokenProvider = { "test-bearer-token" })
+        provider = Life360RestProvider(
+            apiService = api,
+            tokenProvider = { "test-bearer-token" },
+            deviceIdProvider = { "test-device-uuid" },
+            multiStepDelayMs = 0L
+        )
     }
 
     @After
@@ -201,12 +209,14 @@ class Life360RestProviderTest {
     }
 
     @Test
-    fun publishOwnLocation_sendsPutV4LocationsWithBase64UserContext() = runTest {
-        server.enqueue(MockResponse().setResponseCode(200).setBody(""))
+    fun publishOwnLocation_foreMode_sendsForeSrtPushSequenceWithHeadersAndFullFlags() = runTest {
+        repeat(3) {
+            server.enqueue(MockResponse().setResponseCode(200).setBody(""))
+        }
         val telemetry = DeviceTelemetry(
             latitude = 48.1351,
             longitude = 11.5820,
-            accuracyMeters = 9.0f,
+            accuracyMeters = 0.0f, // should be clamped to >= 1.0
             altitudeMeters = 520.0,
             speedMetersPerSecond = 3.5f,
             bearingDegrees = 90f,
@@ -214,22 +224,110 @@ class Life360RestProviderTest {
             isCharging = true,
             isWifiConnected = false,
             timestampMillis = 1700000000_000L,
-            locationMode = "fore"
+            locationMode = "fore",
+            provider = "gps",
+            isMock = true
         )
         val res = provider.publishOwnLocation(telemetry)
         assertTrue(res is AppResult.Success)
-        val req = server.takeRequest()
-        assertEquals("PUT", req.method)
-        assertEquals("/v4/locations", req.path)
-        assertEquals("Bearer test-bearer-token", req.getHeader("Authorization"))
-        val ctxHeader = req.getHeader("X-usercontext")!!
-        val decoded = String(Base64.getDecoder().decode(ctxHeader), Charsets.UTF_8)
-        assertTrue(decoded.contains("\"lat\":48.1351"))
-        assertTrue(decoded.contains("\"lon\":11.582"))
-        assertTrue(decoded.contains("\"battery\":76"))
-        assertTrue(decoded.contains("\"charge\":\"1\""))
-        assertTrue(decoded.contains("\"wifi_state\":\"0\""))
-        assertTrue(decoded.contains("\"lmode\":\"fore\""))
+        assertEquals(3, server.requestCount)
+
+        val expectedModes = listOf("fore", "srt", "push")
+        var previousTs = 0.0
+        for (mode in expectedModes) {
+            val req = server.takeRequest()
+            assertEquals("PUT", req.method)
+            assertEquals("/v4/locations", req.path)
+            assertEquals("Bearer test-bearer-token", req.getHeader("Authorization"))
+            assertEquals("test-device-uuid", req.getHeader("X-Device-Id"))
+            assertEquals("application/json", req.getHeader("Content-Type"))
+            assertTrue(!req.getHeader("X-Request-Id").isNullOrBlank())
+
+            val ctxHeader = req.getHeader("X-Usercontext")!!
+            val decoded = String(Base64.getDecoder().decode(ctxHeader), Charsets.UTF_8)
+            val root = Json.parseToJsonElement(decoded).jsonObject
+            val flags = root["flags"]!!.jsonObject
+            assertEquals("false", flags["clientPlaceBreachAlert"]!!.jsonPrimitive.content)
+            assertEquals("false", flags["clientLowBatteryAlert"]!!.jsonPrimitive.content)
+            val device = root["device"]!!.jsonObject
+            assertEquals("76", device["battery"]!!.jsonPrimitive.content)
+            assertEquals("1", device["charge"]!!.jsonPrimitive.content)
+            assertEquals("0", device["wifi_state"]!!.jsonPrimitive.content)
+            val geo = root["geolocation"]!!.jsonObject
+            assertEquals(48.1351, geo["lat"]!!.jsonPrimitive.double, 0.0001)
+            assertEquals(11.5820, geo["lon"]!!.jsonPrimitive.double, 0.0001)
+            assertTrue(geo["accuracy"]!!.jsonPrimitive.double >= 1.0)
+            val ts = geo["timestamp"]!!.jsonPrimitive.double
+            assertTrue("Expected strictly increasing timestamp", ts > previousTs)
+            previousTs = ts
+            val meta = root["geolocation_meta"]!!.jsonObject
+            assertEquals(mode, meta["lmode"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun publishOwnLocation_srtMode_sendsSrtPushSequence() = runTest {
+        repeat(2) {
+            server.enqueue(MockResponse().setResponseCode(200).setBody(""))
+        }
+        val telemetry = DeviceTelemetry(
+            latitude = 48.1351, longitude = 11.5820, accuracyMeters = 9.0f,
+            altitudeMeters = 520.0, speedMetersPerSecond = 0f, bearingDegrees = -1f,
+            batteryPercent = 80, isCharging = false, isWifiConnected = true,
+            timestampMillis = 1700000000_000L, locationMode = "srt"
+        )
+        val res = provider.publishOwnLocation(telemetry)
+        assertTrue(res is AppResult.Success)
+        assertEquals(2, server.requestCount)
+        val modes = (0 until 2).map {
+            val ctx = server.takeRequest().getHeader("X-Usercontext")!!
+            val decoded = String(Base64.getDecoder().decode(ctx), Charsets.UTF_8)
+            Json.parseToJsonElement(decoded).jsonObject["geolocation_meta"]!!.jsonObject["lmode"]!!.jsonPrimitive.content
+        }
+        assertEquals(listOf("srt", "push"), modes)
+    }
+
+    @Test
+    fun publishOwnLocation_rejectsHtmlChallengeEvenOnHttp200() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "text/html")
+                .setBody("<html>Just a moment...</html>")
+        )
+        val telemetry = DeviceTelemetry(
+            latitude = 48.1, longitude = 11.5, accuracyMeters = 10f,
+            altitudeMeters = 0.0, speedMetersPerSecond = 0f, bearingDegrees = -1f,
+            batteryPercent = 50, isCharging = false, isWifiConnected = true,
+            timestampMillis = 1700000000_000L
+        )
+        val res = provider.publishOwnLocation(telemetry)
+        assertTrue(res is AppResult.Error)
+        assertTrue((res as AppResult.Error).error is AppError.ForbiddenUpstreamWaf)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun publishOwnLocation_abortsSequenceOnHttp400AndReturnsServerDetail() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"error":"Missing header X-Usercontext"}""")
+        )
+        val telemetry = DeviceTelemetry(
+            latitude = 48.1, longitude = 11.5, accuracyMeters = 10f,
+            altitudeMeters = 0.0, speedMetersPerSecond = 0f, bearingDegrees = -1f,
+            batteryPercent = 50, isCharging = false, isWifiConnected = true,
+            timestampMillis = 1700000000_000L
+        )
+        val res = provider.publishOwnLocation(telemetry)
+        assertTrue(res is AppResult.Error)
+        val err = (res as AppResult.Error).error
+        assertTrue(err is AppError.ServerError)
+        assertEquals("HTTP_400", err.code)
+        assertTrue(err.userMessage.contains("Missing header X-Usercontext"))
+        assertEquals(1, server.requestCount)
     }
 
     @Test

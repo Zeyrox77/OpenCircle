@@ -77,14 +77,14 @@ Crucially, **Home Assistant deprecated and removed its core Life360 integration*
 
 ### E2. `PUT /v4/locations` (Own-Device Location Publishing)
 1. **What it does:** Uploads the signed-in user's own GPS coordinates, accuracy, altitude, speed, heading, battery %, charging state, and Wi-Fi state so other Circle members see this phone live.
-2. **How it works:** Community-documented (`preaverage/life360-private-api`) `PUT /v4/locations` with `Authorization: Bearer <token>` and Base64-encoded JSON payload in header `X-usercontext` (`flags`, `device`, `geolocation`, `geolocation_meta.lmode`).
+2. **How it works:** Community-documented (`preaverage/life360-private-api`) `PUT /v4/locations` with `Authorization: Bearer <token>`, `Content-Type: application/json`, persistent per-install random `X-Device-Id`, per-request `X-Request-Id`, and Base64-encoded JSON payload in header `X-Usercontext` (`flags` including `clientPlaceBreachAlert`/`clientLowBatteryAlert`, `device`, `geolocation` with monotonic timestamp and `accuracy >= 1.0`, `geolocation_meta.lmode`). Sends the multi-step `lmode` sequence (`fore` → `srt` → `push` for active moves, `srt` → `push` for heartbeats).
 3. **Officially documented?** No.
 4. **Authorized?** Unofficial; requires the user's own authorized Bearer token and explicit runtime location consent.
 5. **Auth requirements:** Bearer token.
-6. **Available data:** Upload HTTP status (`2xx` = accepted).
-7. **Limitations:** Subject to Cloudflare WAF (`403 Forbidden`) and schema changes; unverified live without a real token.
-8. **Compatibility:** Implemented in `Life360RestProvider.publishOwnLocation(...)`, `LocationSharingService`, and verified with `MockWebServer`.
-9. **Android client fit:** Yes, opt-in via Dashboard/Settings toggle with persistent foreground notification and Stop button.
+6. **Available data:** Upload HTTP status (`2xx` = accepted). Note: OpenCircle verifies the response body is neither a Cloudflare HTML challenge page nor a JSON error object even on HTTP `200`.
+7. **Limitations:** Live unauthenticated probing (2026-12-23) confirmed `PUT /v4/locations` is active behind CloudFront/Cloudflare and validates `Authorization` and `X-Usercontext` JSON schema before returning `400`/`403`. Live upload acceptance still depends on account/session state and Cloudflare WAF.
+8. **Compatibility:** Implemented in `Life360RestProvider.publishOwnLocation(...)`, `LocationFixSelector`, `LocationPublishPolicy`, `LocationSharingService`, and verified with unit + `MockWebServer` tests.
+9. **Android client fit:** Yes, opt-in via Dashboard/Settings toggle with persistent foreground notification, Stop button, and live coordinates/provider status display (`GPS`, `GPS Mock`, `Fused`, `Network`).
 
 ### F. `POST /v3/oauth2/token` (Password Login)
 1. **What it does:** Legacy username/password OAuth token exchange.

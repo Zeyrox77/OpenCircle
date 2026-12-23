@@ -347,7 +347,10 @@ fun DashboardScreen(
                                     LocationUploadStatus.Disabled -> if (state.shareOwnLocation) "Active" else "Off — view-only mode"
                                     LocationUploadStatus.WaitingForFix -> "Acquiring GPS fix..."
                                     LocationUploadStatus.Uploading -> "Uploading position..."
-                                    is LocationUploadStatus.Success -> "Sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)}"
+                                    is LocationUploadStatus.Success -> {
+                                        val tag = formatProviderTag(u.provider, u.isMock)
+                                        "Sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • ${GeoMath.formatCoordinates(u.latitude, u.longitude)} ($tag)"
+                                    }
                                     is LocationUploadStatus.Failed -> "${u.code}: ${u.message}"
                                 }
                                 Text(
@@ -572,6 +575,13 @@ fun DashboardScreen(
             }
         )
     }
+}
+
+private fun formatProviderTag(provider: String, isMock: Boolean): String = when (provider.lowercase()) {
+    "gps" -> if (isMock) "GPS Mock" else "GPS"
+    "fused" -> if (isMock) "Fused Mock" else "Fused"
+    "network" -> if (isMock) "Network Mock" else "Network"
+    else -> if (isMock) "Mock" else provider.replaceFirstChar { it.uppercase() }
 }
 
 @Composable

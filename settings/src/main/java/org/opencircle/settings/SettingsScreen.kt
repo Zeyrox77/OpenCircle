@@ -309,7 +309,11 @@ fun SettingsScreen(
                         LocationUploadStatus.Disabled -> "Location publishing is turned off"
                         LocationUploadStatus.WaitingForFix -> "Waiting for GPS/network fix..."
                         LocationUploadStatus.Uploading -> "Uploading telemetry..."
-                        is LocationUploadStatus.Success -> "Last sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} (${GeoMath.formatCoordinates(u.latitude, u.longitude)})"
+                        is LocationUploadStatus.Success -> {
+                            val tag = formatProviderTag(u.provider, u.isMock)
+                            val acc = if (u.accuracyMeters > 0f) " ±${u.accuracyMeters.toInt()}m" else ""
+                            "Last sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • ${GeoMath.formatCoordinates(u.latitude, u.longitude)} ($tag$acc)"
+                        }
                         is LocationUploadStatus.Failed -> "${u.code}: ${u.message}"
                     }
                     Text(
@@ -475,7 +479,7 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "OpenCircle v0.1.0 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
+                        "OpenCircle v0.1.1 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -535,6 +539,13 @@ fun SettingsScreen(
             }
         )
     }
+}
+
+private fun formatProviderTag(provider: String, isMock: Boolean): String = when (provider.lowercase()) {
+    "gps" -> if (isMock) "GPS Mock" else "GPS"
+    "fused" -> if (isMock) "Fused Mock" else "Fused"
+    "network" -> if (isMock) "Network Mock" else "Network"
+    else -> if (isMock) "Mock" else provider.replaceFirstChar { it.uppercase() }
 }
 
 @Composable

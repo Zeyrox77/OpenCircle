@@ -56,6 +56,7 @@ class UserPreferencesRepository @Inject constructor(
         val PRIVACY_CONSENT = booleanPreferencesKey("privacy_consent_accepted")
         val SHARE_OWN_LOCATION = booleanPreferencesKey("share_own_location")
         val LOCATION_PUBLISH_INTERVAL_SEC = intPreferencesKey("location_publish_interval_sec")
+        val INSTALL_DEVICE_ID = stringPreferencesKey("install_device_id")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.userPreferencesDataStore.data.map { prefs ->
@@ -173,5 +174,21 @@ class UserPreferencesRepository @Inject constructor(
         context.userPreferencesDataStore.edit {
             it[Keys.LOCATION_PUBLISH_INTERVAL_SEC] = seconds.coerceIn(30, 300)
         }
+    }
+
+    suspend fun getOrCreateDeviceId(): String {
+        val existing = context.userPreferencesDataStore.data.first()[Keys.INSTALL_DEVICE_ID]
+        if (!existing.isNullOrBlank()) return existing
+        var generated = ""
+        context.userPreferencesDataStore.edit { prefs ->
+            val current = prefs[Keys.INSTALL_DEVICE_ID]
+            if (!current.isNullOrBlank()) {
+                generated = current
+            } else {
+                generated = java.util.UUID.randomUUID().toString()
+                prefs[Keys.INSTALL_DEVICE_ID] = generated
+            }
+        }
+        return generated
     }
 }

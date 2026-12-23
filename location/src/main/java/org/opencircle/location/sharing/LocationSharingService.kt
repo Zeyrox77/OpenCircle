@@ -33,10 +33,11 @@ import org.opencircle.storage.prefs.UserPreferencesRepository
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 
 /**
- * Foreground location service that continuously reads this device's real GPS/network
+ * Foreground location service that continuously reads this device's real GPS/fused/network
  * coordinates, battery, charging, and Wi-Fi telemetry and publishes them to the active
  * provider (Life360 PUT /v4/locations, custom HTTPS bridge, or Demo provider).
  */
@@ -46,10 +47,10 @@ class LocationSharingService : Service(), LocationListener {
     @Inject lateinit var telemetryProvider: DeviceTelemetryProvider
     @Inject lateinit var syncCoordinator: CircleSyncCoordinator
     @Inject lateinit var preferencesRepository: UserPreferencesRepository
+    @Inject lateinit var publishPolicy: LocationPublishPolicy
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var heartbeatJob: Job? = null
-    private var lastPublishMillis: Long = 0L
     private var minIntervalMs: Long = 60_000L
     private var locationManager: LocationManager? = null
 
@@ -89,7 +90,9 @@ class LocationSharingService : Service(), LocationListener {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            isRunning.set(true)
         } catch (e: SecurityException) {
+            isRunning.set(false)
             syncCoordinator.markLocationSharingPermissionMissing()
             stopSelf()
             return START_NOT_STICKY
@@ -99,10 +102,9 @@ class LocationSharingService : Service(), LocationListener {
             val prefs = preferencesRepository.current()
             minIntervalMs = prefs.locationPublishIntervalSeconds.coerceIn(30, 300) * 1000L
             registerLocationListeners()
-            // Immediate first publish
+            // Immediate first publish with best GPS/Mock/Fused fix
             val initial = syncCoordinator.publishOwnLocationNow(locationMode = "fore")
             updateStatusNotification(initial)
-            lastPublishMillis = System.currentTimeMillis()
             startHeartbeat()
         }
 
@@ -114,23 +116,39 @@ class LocationSharingService : Service(), LocationListener {
         val lm = locationManager ?: return
         try {
             lm.removeUpdates(this)
-            val providers = buildList {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
-                ) add(LocationManager.FUSED_PROVIDER)
-                if (runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
-                    add(LocationManager.GPS_PROVIDER)
-                }
-                if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
-                    add(LocationManager.NETWORK_PROVIDER)
-                }
-            }
-            providers.forEach { provider ->
+            // Responsive updates for GPS & Fake GPS
+            if (runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
                 runCatching {
                     lm.requestLocationUpdates(
-                        provider,
+                        LocationManager.GPS_PROVIDER,
+                        HIGH_PRIORITY_MIN_TIME_MS,
+                        HIGH_PRIORITY_MIN_DISTANCE_M,
+                        this,
+                        Looper.getMainLooper()
+                    )
+                }
+            }
+            // Responsive Fused updates on API 31+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
+            ) {
+                runCatching {
+                    lm.requestLocationUpdates(
+                        LocationManager.FUSED_PROVIDER,
+                        HIGH_PRIORITY_MIN_TIME_MS,
+                        HIGH_PRIORITY_MIN_DISTANCE_M,
+                        this,
+                        Looper.getMainLooper()
+                    )
+                }
+            }
+            // Slow fallback for Network (never spams or overwrites GPS/Mock)
+            if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+                runCatching {
+                    lm.requestLocationUpdates(
+                        LocationManager.NETWORK_PROVIDER,
                         minIntervalMs,
-                        20f,
+                        NETWORK_MIN_DISTANCE_M,
                         this,
                         Looper.getMainLooper()
                     )
@@ -147,29 +165,32 @@ class LocationSharingService : Service(), LocationListener {
         heartbeatJob = serviceScope.launch {
             while (isActive) {
                 delay(minIntervalMs)
-                val elapsed = System.currentTimeMillis() - lastPublishMillis
-                if (elapsed >= minIntervalMs - 2_000L) {
+                if (publishPolicy.isHeartbeatDue(System.currentTimeMillis(), minIntervalMs)) {
                     val result = syncCoordinator.publishOwnLocationNow(locationMode = "srt")
                     updateStatusNotification(result)
-                    lastPublishMillis = System.currentTimeMillis()
                 }
             }
         }
     }
 
     override fun onLocationChanged(location: Location) {
-        if (location.latitude == 0.0 && location.longitude == 0.0) return
-        val now = System.currentTimeMillis()
-        if (now - lastPublishMillis < 15_000L) return
-        lastPublishMillis = now
-        serviceScope.launch {
-            val telemetry = telemetryProvider.locationToTelemetry(location, locationMode = "fore")
-            val result = syncCoordinator.publishAndRefresh(telemetry)
-            updateStatusNotification(result)
+        val candidate = telemetryProvider.toCandidate(location, isFreshActive = true)
+        val decision = publishPolicy.evaluateIncoming(
+            incoming = candidate,
+            nowMillis = System.currentTimeMillis(),
+            configuredIntervalMs = minIntervalMs
+        )
+        if (decision is PublishDecision.Publish) {
+            serviceScope.launch {
+                val telemetry = telemetryProvider.candidateToTelemetry(candidate, locationMode = decision.locationMode)
+                val result = syncCoordinator.publishAndRefresh(telemetry)
+                updateStatusNotification(result)
+            }
         }
     }
 
     override fun onDestroy() {
+        isRunning.set(false)
         heartbeatJob?.cancel()
         runCatching { locationManager?.removeUpdates(this) }
         serviceScope.cancel()
@@ -192,7 +213,7 @@ class LocationSharingService : Service(), LocationListener {
         val text = when (status) {
             is LocationUploadStatus.Success -> {
                 val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(status.uploadedAtMillis))
-                "Last shared at $time"
+                "Shared via ${formatProviderLabel(status.provider, status.isMock)} at $time"
             }
             is LocationUploadStatus.Failed -> "Upload issue (${status.code})"
             LocationUploadStatus.Uploading -> "Uploading location..."
@@ -201,6 +222,13 @@ class LocationSharingService : Service(), LocationListener {
         }
         val nm = getSystemService(NotificationManager::class.java) ?: return
         runCatching { nm.notify(NOTIFICATION_ID, buildNotification(text)) }
+    }
+
+    private fun formatProviderLabel(provider: String, isMock: Boolean): String = when (provider.lowercase()) {
+        "gps" -> if (isMock) "GPS Mock" else "GPS"
+        "fused" -> if (isMock) "Fused Mock" else "Fused"
+        "network" -> if (isMock) "Network Mock" else "Network"
+        else -> if (isMock) "Mock" else provider.replaceFirstChar { it.uppercase() }
     }
 
     private fun buildNotification(text: String): Notification {
@@ -237,7 +265,12 @@ class LocationSharingService : Service(), LocationListener {
     companion object {
         const val CHANNEL_ID = "opencircle_location_sharing"
         private const val NOTIFICATION_ID = 4201
+        private const val HIGH_PRIORITY_MIN_TIME_MS = 5_000L
+        private const val HIGH_PRIORITY_MIN_DISTANCE_M = 10f
+        private const val NETWORK_MIN_DISTANCE_M = 50f
         const val ACTION_STOP = "org.opencircle.location.sharing.STOP"
+
+        val isRunning: AtomicBoolean = AtomicBoolean(false)
 
         fun start(context: Context) {
             val intent = Intent(context, LocationSharingService::class.java)

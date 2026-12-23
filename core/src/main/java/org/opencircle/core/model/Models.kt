@@ -202,7 +202,9 @@ data class DeviceTelemetry(
     val isCharging: Boolean,
     val isWifiConnected: Boolean,
     val timestampMillis: Long,
-    val locationMode: String = "fore"
+    val locationMode: String = "fore",
+    val provider: String = "unknown",
+    val isMock: Boolean = false
 )
 
 sealed interface LocationUploadStatus {
@@ -212,7 +214,10 @@ sealed interface LocationUploadStatus {
     data class Success(
         val uploadedAtMillis: Long,
         val latitude: Double,
-        val longitude: Double
+        val longitude: Double,
+        val provider: String = "unknown",
+        val isMock: Boolean = false,
+        val accuracyMeters: Float = 0f
     ) : LocationUploadStatus
     data class Failed(
         val code: String,

@@ -11,6 +11,7 @@ import retrofit2.http.Field
 import retrofit2.http.FormUrlEncoded
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.Headers
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
@@ -64,9 +65,12 @@ interface Life360ApiService {
         @Field("type") type: String = "location"
     ): Response<LocationRequestResponseDto>
 
+    @Headers("Content-Type: application/json")
     @PUT("v4/locations")
     suspend fun updateOwnLocation(
         @Header("Authorization") authorization: String,
-        @Header("X-usercontext") userContextBase64: String
+        @Header("X-Usercontext") userContextBase64: String,
+        @Header("X-Device-Id") deviceId: String,
+        @Header("X-Request-Id") requestId: String
     ): Response<ResponseBody>
 }

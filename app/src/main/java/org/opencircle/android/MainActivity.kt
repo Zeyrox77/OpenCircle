@@ -54,6 +54,8 @@ import org.opencircle.authentication.ui.Life360WebLoginScreen
 import org.opencircle.circles.CirclesScreen
 import org.opencircle.circles.PlacesScreen
 import org.opencircle.core.model.UserPreferences
+import org.opencircle.location.sharing.BackgroundReadinessHelper
+import org.opencircle.location.sharing.LocationSharingService
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.maps.MapScreen
 import org.opencircle.members.LocationHistoryScreen
@@ -120,7 +122,10 @@ class MainActivity : ComponentActivity() {
                         OnboardingNav()
                     }
                     else -> {
-                        OpenCircleRootNav(syncCoordinator = syncCoordinator)
+                        OpenCircleRootNav(
+                            syncCoordinator = syncCoordinator,
+                            shareOwnLocation = prefs.shareOwnLocation
+                        )
                     }
                 }
             }
@@ -206,13 +211,26 @@ private fun navigateToTopLevelTab(navController: NavHostController, route: Strin
 
 @Composable
 private fun OpenCircleRootNav(
-    syncCoordinator: CircleSyncCoordinator
+    syncCoordinator: CircleSyncCoordinator,
+    shareOwnLocation: Boolean
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
+
+    // Ensure foreground sharing service is running when the user returns to the app
+    LaunchedEffect(lifecycleOwner, shareOwnLocation) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            if (shareOwnLocation &&
+                BackgroundReadinessHelper.check(context).hasForegroundLocation &&
+                !LocationSharingService.isRunning.get()
+            ) {
+                runCatching { LocationSharingService.start(context) }
+            }
+        }
+    }
 
     // Foreground live refresh every 45s while the app is visible
     LaunchedEffect(lifecycleOwner) {

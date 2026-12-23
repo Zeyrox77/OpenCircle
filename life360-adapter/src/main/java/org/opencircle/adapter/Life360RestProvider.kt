@@ -1,6 +1,8 @@
 package org.opencircle.adapter
 
+import kotlinx.coroutines.delay
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -9,9 +11,12 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.ResponseBody
 import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
@@ -29,6 +34,8 @@ import org.opencircle.network.dto.PlaceDto
 import retrofit2.Response
 import java.io.IOException
 import java.util.Base64
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Adapter translating community-documented Life360 v3/v4 REST JSON responses
@@ -40,10 +47,13 @@ class Life360RestProvider(
     private val apiService: Life360ApiService,
     private val tokenProvider: () -> String?,
     override val providerMode: ProviderMode = ProviderMode.LIFE360_TOKEN,
-    private val requireToken: Boolean = true
+    private val requireToken: Boolean = true,
+    private val deviceIdProvider: suspend () -> String = { UUID.randomUUID().toString() },
+    private val multiStepDelayMs: Long = 200L
 ) : CircleDataProvider {
 
     override val isSimulated: Boolean = false
+    private val lastUploadedTimestampMillis = AtomicLong(0L)
 
     private fun buildAuthHeader(): AppResult<String> {
         val raw = tokenProvider()?.trim().orEmpty()
@@ -131,12 +141,36 @@ class Life360RestProvider(
 
     override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> =
         withAuth { auth ->
-            val payload = encodeUserContext(telemetry)
-            when (val res = executeCallAllowEmpty { apiService.updateOwnLocation(auth, payload) }) {
-                is AppResult.Error -> res
-                is AppResult.Success -> AppResult.Success(true)
+            val deviceId = deviceIdProvider().ifBlank { UUID.randomUUID().toString() }
+            val modes = when (telemetry.locationMode) {
+                "fore" -> listOf("fore", "srt", "push")
+                "srt" -> listOf("srt", "push")
+                else -> listOf(telemetry.locationMode)
             }
+            for ((index, mode) in modes.withIndex()) {
+                if (index > 0 && multiStepDelayMs > 0L) {
+                    delay(multiStepDelayMs)
+                }
+                val stepTs = nextMonotonicTimestampMillis(telemetry.timestampMillis)
+                val stepTelemetry = telemetry.copy(locationMode = mode, timestampMillis = stepTs)
+                val payload = encodeUserContext(stepTelemetry)
+                val requestId = UUID.randomUUID().toString()
+                val res = executeLocationUpload {
+                    apiService.updateOwnLocation(auth, payload, deviceId, requestId)
+                }
+                if (res is AppResult.Error) return@withAuth res
+            }
+            AppResult.Success(true)
         }
+
+    private fun nextMonotonicTimestampMillis(candidateMillis: Long): Long {
+        while (true) {
+            val prev = lastUploadedTimestampMillis.get()
+            val base = candidateMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val next = if (prev > 0L && base <= prev) prev + 100L else base
+            if (lastUploadedTimestampMillis.compareAndSet(prev, next)) return next
+        }
+    }
 
     private suspend inline fun <T> withAuth(block: (String) -> AppResult<T>): AppResult<T> {
         return when (val auth = buildAuthHeader()) {
@@ -171,19 +205,71 @@ class Life360RestProvider(
         }
     }
 
-    private suspend fun <T> executeCallAllowEmpty(call: suspend () -> Response<T>): AppResult<Boolean> {
+    private suspend fun executeLocationUpload(call: suspend () -> Response<ResponseBody>): AppResult<Boolean> {
         return try {
             val response = call()
             if (response.isSuccessful) {
+                val contentType = response.headers()["Content-Type"]?.lowercase().orEmpty()
+                val bodyText = runCatching { response.body()?.use { it.string() }.orEmpty().trim() }.getOrDefault("")
+                if (contentType.contains("text/html") || bodyText.startsWith("<")) {
+                    return AppResult.Error(
+                        AppError.ForbiddenUpstreamWaf(
+                            "Life360 returned an HTML challenge page instead of accepting the location update. OpenCircle does not bypass Cloudflare protection."
+                        )
+                    )
+                }
+                if (bodyText.startsWith("{")) {
+                    val errMsg = extractJsonErrorMessage(bodyText)
+                    if (!errMsg.isNullOrBlank()) {
+                        return AppResult.Error(
+                            AppError.ServerError(response.code(), "Life360 rejected location upload: $errMsg")
+                        )
+                    }
+                }
                 AppResult.Success(true)
             } else {
-                AppResult.Error(mapHttpError(response.code(), response.message()))
+                val rawError = runCatching { response.errorBody()?.use { it.string() }.orEmpty() }.getOrDefault("")
+                val snippet = sanitizeErrorSnippet(rawError)
+                val code = response.code()
+                val error = when (code) {
+                    401 -> AppError.Unauthorized()
+                    403 -> AppError.ForbiddenUpstreamWaf(
+                        "Life360 rejected the location upload (HTTP 403). Your session may not be authorized for uploads or may be blocked by Cloudflare WAF. Try signing in again."
+                    )
+                    429 -> AppError.RateLimited()
+                    else -> {
+                        val detail = if (snippet.isNotEmpty()) ": $snippet" else ""
+                        AppError.ServerError(code, "Upload failed (HTTP $code)$detail")
+                    }
+                }
+                AppResult.Error(error)
             }
         } catch (e: IOException) {
             AppResult.Error(AppError.NetworkUnavailable())
         } catch (e: Exception) {
             AppResult.Error(AppError.Unknown(e.localizedMessage ?: "Unexpected error while uploading location."))
         }
+    }
+
+    private fun extractJsonErrorMessage(jsonBody: String): String? {
+        return runCatching {
+            val obj = Json.parseToJsonElement(jsonBody).jsonObject
+            val candidate = obj["errorMessage"]?.jsonPrimitive?.contentOrNull
+                ?: obj["error"]?.jsonPrimitive?.contentOrNull
+            candidate?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    private fun sanitizeErrorSnippet(raw: String): String {
+        if (raw.isBlank()) return ""
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("<")) return ""
+        val jsonMsg = if (trimmed.startsWith("{")) extractJsonErrorMessage(trimmed) else null
+        val cleaned = (jsonMsg ?: trimmed)
+            .replace(Regex("<[^>]*>"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned.take(160)
     }
 
     private fun mapHttpError(code: Int, message: String): AppError = when (code) {
@@ -291,27 +377,43 @@ class Life360RestProvider(
         }
 
         internal fun encodeUserContext(telemetry: DeviceTelemetry): String {
+            val safeAccuracy = telemetry.accuracyMeters
+                .takeIf { it.isFinite() && it > 0f }
+                ?.coerceAtLeast(1f)
+                ?.toDouble()
+                ?: 10.0
+            val safeVerticalAccuracy = safeAccuracy.coerceAtLeast(5.0)
+            val safeAltitude = telemetry.altitudeMeters.takeIf { it.isFinite() } ?: 0.0
+            val safeSpeed = telemetry.speedMetersPerSecond
+                .takeIf { it.isFinite() }
+                ?.coerceAtLeast(0f)
+                ?.toDouble()
+                ?: 0.0
+            val safeHeading = telemetry.bearingDegrees.takeIf { it.isFinite() }?.toDouble() ?: -1.0
+
             val obj: JsonObject = buildJsonObject {
                 putJsonObject("flags") {
                     put("deliveryPath", "lpse")
                     put("preciseLocation", "fullAccuracy")
+                    put("clientPlaceBreachAlert", false)
+                    put("clientLowBatteryAlert", false)
                 }
                 putJsonObject("device") {
-                    put("userActivity", if (telemetry.speedMetersPerSecond >= 4.0f) "automotive" else "unknown")
+                    put("userActivity", if (safeSpeed >= 4.0) "automotive" else "unknown")
                     put("wifi_state", if (telemetry.isWifiConnected) "1" else "0")
                     put("charge", if (telemetry.isCharging) "1" else "0")
                     put("battery", telemetry.batteryPercent.coerceIn(0, 100))
-                    put("build", "0.1.0")
+                    put("build", "0.1.1")
                 }
                 putJsonObject("geolocation") {
                     put("timestamp", telemetry.timestampMillis / 1000.0)
                     put("lat", telemetry.latitude)
                     put("lon", telemetry.longitude)
-                    put("accuracy", telemetry.accuracyMeters.coerceAtLeast(0f).toDouble())
-                    put("alt", telemetry.altitudeMeters)
-                    put("vertical_accuracy", telemetry.accuracyMeters.coerceAtLeast(0f).toDouble())
-                    put("speed", telemetry.speedMetersPerSecond.coerceAtLeast(0f).toDouble())
-                    put("heading", telemetry.bearingDegrees.toDouble())
+                    put("accuracy", safeAccuracy)
+                    put("alt", safeAltitude)
+                    put("vertical_accuracy", safeVerticalAccuracy)
+                    put("speed", safeSpeed)
+                    put("heading", safeHeading)
                     put("age", 0.1)
                 }
                 putJsonObject("geolocation_meta") {

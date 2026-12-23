@@ -15,6 +15,7 @@ import androidx.work.WorkerParameters
 import dagger.assisted.Assisted
 import dagger.assisted.AssistedInject
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -33,8 +34,10 @@ import org.opencircle.core.model.SyncStatus
 import org.opencircle.core.result.AppError
 import org.opencircle.core.result.AppResult
 import org.opencircle.location.device.DeviceTelemetryProvider
+import org.opencircle.location.device.LocationCandidate
 import org.opencircle.location.geofence.GeofenceTransition
 import org.opencircle.location.geofence.LocalGeofenceEngine
+import org.opencircle.location.sharing.LocationPublishPolicy
 import org.opencircle.notifications.AlertDispatcher
 import org.opencircle.storage.db.CircleDao
 import org.opencircle.storage.db.LocationHistoryDao
@@ -61,9 +64,11 @@ class CircleSyncCoordinator @Inject constructor(
     private val historyDao: LocationHistoryDao,
     private val notificationDao: NotificationDao,
     private val preferencesRepository: UserPreferencesRepository,
-    private val alertDispatcher: AlertDispatcher
+    private val alertDispatcher: AlertDispatcher,
+    private val publishPolicy: LocationPublishPolicy
 ) {
     private val mutex = Mutex()
+    private val publishMutex = Mutex()
     private val geofenceEngine = LocalGeofenceEngine()
     private val _syncStatus = MutableStateFlow<SyncStatus>(SyncStatus.Idle)
     val syncStatus: StateFlow<SyncStatus> = _syncStatus.asStateFlow()
@@ -245,6 +250,7 @@ class CircleSyncCoordinator @Inject constructor(
     }
 
     fun markLocationSharingDisabled() {
+        publishPolicy.reset()
         _locationUploadStatus.value = LocationUploadStatus.Disabled
     }
 
@@ -260,13 +266,41 @@ class CircleSyncCoordinator @Inject constructor(
         return providerRouter.resolveActiveProvider().publishOwnLocation(telemetry)
     }
 
-    suspend fun publishAndRefresh(telemetry: DeviceTelemetry): LocationUploadStatus {
+    suspend fun publishAndRefresh(telemetry: DeviceTelemetry): LocationUploadStatus = publishMutex.withLock {
         _locationUploadStatus.value = LocationUploadStatus.Uploading
         val now = System.currentTimeMillis()
-        return when (val res = publishOwnLocation(telemetry)) {
+        val provider = providerRouter.resolveActiveProvider()
+        return@withLock when (val res = provider.publishOwnLocation(telemetry)) {
             is AppResult.Success -> {
-                val ok = LocationUploadStatus.Success(now, telemetry.latitude, telemetry.longitude)
+                publishPolicy.recordPublished(
+                    LocationCandidate(
+                        provider = telemetry.provider,
+                        latitude = telemetry.latitude,
+                        longitude = telemetry.longitude,
+                        accuracyMeters = telemetry.accuracyMeters,
+                        altitudeMeters = telemetry.altitudeMeters,
+                        speedMetersPerSecond = telemetry.speedMetersPerSecond,
+                        bearingDegrees = telemetry.bearingDegrees,
+                        timeMillis = telemetry.timestampMillis,
+                        elapsedRealtimeNanos = 0L,
+                        isMock = telemetry.isMock,
+                        isFreshActive = true
+                    ),
+                    publishedAtMillis = now
+                )
+                val ok = LocationUploadStatus.Success(
+                    uploadedAtMillis = now,
+                    latitude = telemetry.latitude,
+                    longitude = telemetry.longitude,
+                    provider = telemetry.provider,
+                    isMock = telemetry.isMock,
+                    accuracyMeters = telemetry.accuracyMeters
+                )
                 _locationUploadStatus.value = ok
+                // Allow upstream location ingestion pipeline to commit before re-fetching
+                if (!provider.isSimulated) {
+                    delay(1_200L)
+                }
                 syncAll(postSystemNotifications = false)
                 ok
             }
