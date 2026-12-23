@@ -20,19 +20,31 @@ object LocationAnalyticsCalculator {
             )
         }
 
-        val sorted = rawPoints.sortedBy { it.timestampMillis }
-        var totalDist = 0.0
+        val cleaned = TrailProcessor.cleanPoints(rawPoints)
+        if (cleaned.isEmpty()) {
+            return DrivingSummary(
+                memberId = memberId,
+                totalDistanceMeters = 0.0,
+                maxSpeedKmh = 0f,
+                averageMovingSpeedKmh = 0f,
+                movingDurationMillis = 0L,
+                stationaryDurationMillis = 0L,
+                tripSegments = 0,
+                pointCount = 0,
+                mostVisitedPlace = null
+            )
+        }
+
+        val segments = TrailProcessor.buildSegments(cleaned)
         var maxSpeedKmh = 0f
         var movingMillis = 0L
         var stationaryMillis = 0L
         var movingSpeedSum = 0f
         var movingSpeedSamples = 0
-        var tripSegments = 0
-        var inTrip = false
         val placeCounts = mutableMapOf<String, Int>()
 
-        for (i in sorted.indices) {
-            val pt = sorted[i]
+        for (i in cleaned.indices) {
+            val pt = cleaned[i]
             val speedKmh = GeoMath.metersPerSecondToKmh(pt.speedMetersPerSecond)
             if (speedKmh > maxSpeedKmh) maxSpeedKmh = speedKmh
 
@@ -40,12 +52,6 @@ object LocationAnalyticsCalculator {
             if (isMoving) {
                 movingSpeedSum += speedKmh
                 movingSpeedSamples++
-                if (!inTrip) {
-                    tripSegments++
-                    inTrip = true
-                }
-            } else {
-                inTrip = false
             }
 
             pt.placeName?.takeIf { it.isNotBlank() }?.let { place ->
@@ -53,19 +59,15 @@ object LocationAnalyticsCalculator {
             }
 
             if (i > 0) {
-                val prev = sorted[i - 1]
+                val prev = cleaned[i - 1]
                 val dt = (pt.timestampMillis - prev.timestampMillis).coerceAtLeast(0L)
-                val segDist = GeoMath.haversineDistanceMeters(
-                    prev.latitude, prev.longitude, pt.latitude, pt.longitude
-                )
-                // Ignore GPS jumps over 50 km in a single sample
-                if (segDist <= 50_000.0) {
-                    totalDist += segDist
+                if (dt <= TrailProcessor.MAX_TIME_GAP_MS) {
+                    if (isMoving) movingMillis += dt else stationaryMillis += dt
                 }
-                if (isMoving) movingMillis += dt else stationaryMillis += dt
             }
         }
 
+        val totalDist = segments.sumOf { it.totalDistanceMeters }
         val mostVisited = placeCounts.maxByOrNull { it.value }?.key
         val avgMoving = if (movingSpeedSamples > 0) movingSpeedSum / movingSpeedSamples else 0f
 
@@ -76,8 +78,8 @@ object LocationAnalyticsCalculator {
             averageMovingSpeedKmh = avgMoving,
             movingDurationMillis = movingMillis,
             stationaryDurationMillis = stationaryMillis,
-            tripSegments = tripSegments,
-            pointCount = sorted.size,
+            tripSegments = segments.size,
+            pointCount = cleaned.size,
             mostVisitedPlace = mostVisited
         )
     }

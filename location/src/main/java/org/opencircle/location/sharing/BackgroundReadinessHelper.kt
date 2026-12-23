@@ -14,7 +14,8 @@ data class LocationReadiness(
     val hasForegroundLocation: Boolean,
     val hasBackgroundLocation: Boolean,
     val hasNotificationPermission: Boolean,
-    val isBatteryUnrestricted: Boolean
+    val isBatteryUnrestricted: Boolean,
+    val hasActivityRecognition: Boolean = false
 ) {
     val isFullyReady: Boolean
         get() = hasForegroundLocation && hasBackgroundLocation && hasNotificationPermission && isBatteryUnrestricted
@@ -49,11 +50,16 @@ object BackgroundReadinessHelper {
         val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val unrestricted = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
 
+        val hasActivityRecognition = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACTIVITY_RECOGNITION
+        ) == PackageManager.PERMISSION_GRANTED
+
         return LocationReadiness(
             hasForegroundLocation = hasForeground,
             hasBackgroundLocation = hasBackground,
             hasNotificationPermission = hasNotifications,
-            isBatteryUnrestricted = unrestricted
+            isBatteryUnrestricted = unrestricted,
+            hasActivityRecognition = hasActivityRecognition
         )
     }
 

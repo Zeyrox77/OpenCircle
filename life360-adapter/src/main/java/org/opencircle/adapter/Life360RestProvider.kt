@@ -154,6 +154,36 @@ class Life360RestProvider(
             }
         }
 
+    override suspend fun startSmartRealTime(circleId: String): AppResult<Boolean> =
+        withAuth { auth ->
+            val deviceId = deviceIdProvider().ifBlank { UUID.randomUUID().toString() }
+            val requestId = UUID.randomUUID().toString()
+            val bodyJson = buildJsonObject {
+                put("ip_address", "")
+                put("requestTrace", false)
+            }.toString()
+            try {
+                val resp = apiService.startSmartRealTime(
+                    authorization = auth,
+                    circleId = circleId,
+                    deviceId = deviceId,
+                    requestId = requestId,
+                    body = bodyJson.toByteArray(Charsets.UTF_8).toRequestBody(JSON_EXACT_MEDIA_TYPE)
+                )
+                if (resp.isSuccessful) {
+                    formClose(resp)
+                    AppResult.Success(true)
+                } else {
+                    formClose(resp)
+                    AppResult.Error(mapHttpError(resp.code(), resp.message()))
+                }
+            } catch (_: IOException) {
+                AppResult.Error(AppError.NetworkUnavailable())
+            } catch (e: Exception) {
+                AppResult.Error(AppError.Unknown(e.localizedMessage ?: "Failed to start smart real-time updates."))
+            }
+        }
+
     override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport> =
         withAuth { auth ->
             val deviceId = deviceIdProvider().ifBlank { UUID.randomUUID().toString() }
@@ -604,7 +634,7 @@ class Life360RestProvider(
     }
 
     companion object {
-        private const val APP_VERSION = "0.1.3"
+        private const val APP_VERSION = "0.1.4"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val JSON_EXACT_MEDIA_TYPE = "application/json".toMediaType()
         private val ISO_UTC_MILLIS: DateTimeFormatter =

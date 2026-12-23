@@ -39,6 +39,9 @@ class UserPreferencesRepository @Inject constructor(
         val DISTANCE_UNIT = stringPreferencesKey("distance_unit")
         val MAP_STYLE = stringPreferencesKey("map_style")
         val SYNC_INTERVAL_MINUTES = intPreferencesKey("sync_interval_minutes")
+        val FOREGROUND_SYNC_INTERVAL_SEC = intPreferencesKey("foreground_sync_interval_sec")
+        val ADAPTIVE_MOTION_TRACKING = booleanPreferencesKey("adaptive_motion_tracking")
+        val SMART_REALTIME_WAKE = booleanPreferencesKey("smart_realtime_wake")
         val HISTORY_RETENTION_DAYS = intPreferencesKey("history_retention_days")
 
         val PLACE_ALERTS = booleanPreferencesKey("place_alerts")
@@ -77,8 +80,11 @@ class UserPreferencesRepository @Inject constructor(
                 ?: DistanceUnit.METRIC,
             mapStyle = prefs[Keys.MAP_STYLE]
                 ?.let { runCatching { MapStyle.valueOf(it) }.getOrNull() }
-                ?: MapStyle.OSM_STANDARD,
-            syncIntervalMinutes = (prefs[Keys.SYNC_INTERVAL_MINUTES] ?: 30).coerceIn(15, 120),
+                ?: MapStyle.OSM_AUTO,
+            syncIntervalMinutes = (prefs[Keys.SYNC_INTERVAL_MINUTES] ?: 15).coerceIn(15, 120),
+            foregroundSyncIntervalSeconds = (prefs[Keys.FOREGROUND_SYNC_INTERVAL_SEC] ?: 15).coerceIn(10, 60),
+            adaptiveMotionTracking = prefs[Keys.ADAPTIVE_MOTION_TRACKING] ?: true,
+            smartRealTimeWakeEnabled = prefs[Keys.SMART_REALTIME_WAKE] ?: true,
             localHistoryRetentionDays = prefs[Keys.HISTORY_RETENTION_DAYS] ?: 0,
             alertSettings = AlertSettings(
                 placeAlertsEnabled = prefs[Keys.PLACE_ALERTS] ?: true,
@@ -135,6 +141,18 @@ class UserPreferencesRepository @Inject constructor(
 
     suspend fun setSyncIntervalMinutes(minutes: Int) {
         context.userPreferencesDataStore.edit { it[Keys.SYNC_INTERVAL_MINUTES] = minutes.coerceIn(15, 120) }
+    }
+
+    suspend fun setForegroundSyncIntervalSeconds(seconds: Int) {
+        context.userPreferencesDataStore.edit { it[Keys.FOREGROUND_SYNC_INTERVAL_SEC] = seconds.coerceIn(10, 60) }
+    }
+
+    suspend fun setAdaptiveMotionTracking(enabled: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.ADAPTIVE_MOTION_TRACKING] = enabled }
+    }
+
+    suspend fun setSmartRealTimeWakeEnabled(enabled: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.SMART_REALTIME_WAKE] = enabled }
     }
 
     suspend fun setHistoryRetentionDays(days: Int) {

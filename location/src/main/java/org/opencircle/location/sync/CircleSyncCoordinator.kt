@@ -31,6 +31,7 @@ import org.opencircle.core.model.LocationHistoryPoint
 import org.opencircle.core.model.LocationPublishReport
 import org.opencircle.core.model.LocationUploadDiagnostics
 import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.MotionMode
 import org.opencircle.core.model.NotificationCategory
 import org.opencircle.core.model.ProviderMode
 import org.opencircle.core.model.ServerConfirmation
@@ -38,8 +39,10 @@ import org.opencircle.core.model.SyncStatus
 import org.opencircle.core.provider.CircleDataProvider
 import org.opencircle.core.result.AppError
 import org.opencircle.core.result.AppResult
+import org.opencircle.location.analytics.TrailProcessor
 import org.opencircle.location.device.DeviceTelemetryProvider
 import org.opencircle.location.device.LocationCandidate
+import org.opencircle.location.device.LocationFixSelector
 import org.opencircle.location.geofence.GeofenceTransition
 import org.opencircle.location.geofence.LocalGeofenceEngine
 import org.opencircle.location.sharing.LocationPublishPolicy
@@ -53,7 +56,9 @@ import org.opencircle.storage.db.PlaceDao
 import org.opencircle.storage.db.toDomain
 import org.opencircle.storage.db.toEntity
 import org.opencircle.storage.prefs.UserPreferencesRepository
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -81,8 +86,62 @@ class CircleSyncCoordinator @Inject constructor(
     private val _locationUploadStatus = MutableStateFlow<LocationUploadStatus>(LocationUploadStatus.Disabled)
     val locationUploadStatus: StateFlow<LocationUploadStatus> = _locationUploadStatus.asStateFlow()
 
+    private val _motionMode = MutableStateFlow(MotionMode.MOVING)
+    val motionMode: StateFlow<MotionMode> = _motionMode.asStateFlow()
+
+    private val lastWakeByCircle = ConcurrentHashMap<String, Long>()
+    private val consecutiveRateLimits = AtomicInteger(0)
+
     @Volatile
     private var lastSuccessfulSyncMillis: Long = 0L
+
+    fun updateMotionMode(mode: MotionMode) {
+        _motionMode.value = mode
+    }
+
+    suspend fun wakeActiveCircleIfDue(minCooldownMs: Long = 120_000L): Boolean {
+        val prefs = preferencesRepository.current()
+        if (!prefs.smartRealTimeWakeEnabled) return false
+        val provider = providerRouter.resolveActiveProvider()
+        if (provider.isSimulated) return false
+        val circleId = prefs.activeCircleId ?: circleDao.getAll().firstOrNull()?.id ?: return false
+        val now = System.currentTimeMillis()
+        val prevWake = lastWakeByCircle[circleId] ?: 0L
+        if (prevWake > 0L && (now - prevWake) < minCooldownMs) return false
+        lastWakeByCircle[circleId] = now
+        return when (val res = provider.startSmartRealTime(circleId)) {
+            is AppResult.Success -> res.data
+            is AppResult.Error -> {
+                if (res.error.code == "HTTP_429") consecutiveRateLimits.incrementAndGet()
+                false
+            }
+        }
+    }
+
+    suspend fun recommendedForegroundIntervalMillis(
+        isMapVisible: Boolean,
+        isPrimaryScreen: Boolean,
+        configuredSeconds: Int
+    ): Long {
+        val baseMs = configuredSeconds.coerceIn(10, 60) * 1000L
+        val targetMs = when {
+            isMapVisible -> {
+                val activeCircleId = preferencesRepository.current().activeCircleId
+                val anyDriving = if (activeCircleId != null) {
+                    memberDao.getByCircle(activeCircleId).any { it.isDriving }
+                } else false
+                if (anyDriving) minOf(baseMs, 10_000L) else baseMs
+            }
+            isPrimaryScreen -> maxOf(baseMs, 20_000L)
+            else -> 60_000L
+        }
+        val backoffs = consecutiveRateLimits.get().coerceIn(0, 4)
+        return if (backoffs > 0) {
+            minOf(targetMs * (1L shl backoffs), 120_000L)
+        } else {
+            targetMs
+        }
+    }
 
     suspend fun syncIfStale(maxAgeMillis: Long = 20_000L): SyncStatus {
         val age = System.currentTimeMillis() - lastSuccessfulSyncMillis
@@ -122,6 +181,7 @@ class CircleSyncCoordinator @Inject constructor(
         val circlesResult = provider.getCircles()
         val circles = when (circlesResult) {
             is AppResult.Error -> {
+                if (circlesResult.error.code == "HTTP_429") consecutiveRateLimits.incrementAndGet()
                 val failed = SyncStatus.Failed(
                     message = circlesResult.error.userMessage,
                     code = circlesResult.error.code,
@@ -159,8 +219,10 @@ class CircleSyncCoordinator @Inject constructor(
         var totalMembers = 0
         var activeCircleMemberCount = 0
         var firstMemberError: AppError? = null
+        val orderedCircles = circles.sortedByDescending { it.id == activeCircleId }
+        val recordedMemberIds = HashSet<String>()
 
-        for (circle in circles) {
+        for (circle in orderedCircles) {
             val previousMembers = memberDao.getByCircle(circle.id)
                 .map { it.toDomain() }
                 .associateBy { it.id }
@@ -207,7 +269,9 @@ class CircleSyncCoordinator @Inject constructor(
                     }
 
                     for (member in members) {
-                        recordHistoryIfChanged(member, now)
+                        if (recordedMemberIds.add(member.id)) {
+                            recordHistoryIfChanged(member, now)
+                        }
                         evaluateMemberAlerts(previousMembers[member.id], member, prefs.alertSettings, postSystemNotifications)
                     }
 
@@ -238,6 +302,7 @@ class CircleSyncCoordinator @Inject constructor(
         }
 
         if (totalMembers == 0 && firstMemberError != null) {
+            if (firstMemberError.code == "HTTP_429") consecutiveRateLimits.incrementAndGet()
             val failed = SyncStatus.Failed(
                 message = firstMemberError.userMessage,
                 code = firstMemberError.code,
@@ -247,6 +312,7 @@ class CircleSyncCoordinator @Inject constructor(
             return@withLock failed
         }
 
+        consecutiveRateLimits.set(0)
         lastSuccessfulSyncMillis = now
         val activeCircleName = circles.firstOrNull { it.id == activeCircleId }?.name ?: "OpenCircle"
         updateWidgetState(activeCircleName, activeCircleMemberCount, now)
@@ -439,20 +505,32 @@ class CircleSyncCoordinator @Inject constructor(
 
     private suspend fun recordHistoryIfChanged(member: CircleMember, nowMillis: Long) {
         val loc = member.location ?: return
+        if (!LocationFixSelector.isValidCoordinates(loc.latitude, loc.longitude)) return
+        if (loc.accuracyMeters.isFinite() && loc.accuracyMeters > TrailProcessor.MAX_ACCURACY_METERS) return
+
         val existingCount = historyDao.countForMember(member.id)
         if (existingCount == 0 && member.isSimulated) {
             val seeded = providerRouter.demoProvider.generateSeedHistory(member, nowMillis)
             historyDao.insertAll(seeded.map { it.toEntity() })
         }
 
+        val pointTs = loc.timestampMillis.takeIf { it > 0L } ?: nowMillis
         val latest = historyDao.getLatestForMember(member.id)
         val shouldInsert = if (latest == null) {
             true
         } else {
+            if (pointTs <= latest.timestampMillis) return
             val movedMeters = GeoMath.haversineDistanceMeters(
                 latest.latitude, latest.longitude, loc.latitude, loc.longitude
             )
-            movedMeters >= 20.0 || (nowMillis - latest.timestampMillis) >= 10 * 60_000L
+            val dtSeconds = (pointTs - latest.timestampMillis) / 1000.0
+            // Drop sudden single-step impossible teleport spikes (e.g. cell-tower jump)
+            if (dtSeconds in 1.0..120.0 && movedMeters > 500.0 && (movedMeters / dtSeconds) > TrailProcessor.MAX_REALISTIC_SPEED_MPS) {
+                return
+            }
+            val minMove = if (loc.isDriving || loc.speedMetersPerSecond >= 2.0f) 15.0 else 25.0
+            val placeChanged = !loc.placeName.isNullOrBlank() && loc.placeName != latest.placeName
+            movedMeters >= minMove || placeChanged || (pointTs - latest.timestampMillis) >= 60 * 60_000L
         }
 
         if (shouldInsert) {
@@ -467,7 +545,7 @@ class CircleSyncCoordinator @Inject constructor(
                     batteryPercent = member.batteryPercent,
                     isDriving = loc.isDriving,
                     placeName = loc.placeName,
-                    timestampMillis = loc.timestampMillis.takeIf { it > 0L } ?: nowMillis
+                    timestampMillis = pointTs
                 ).toEntity()
             )
         }
@@ -555,7 +633,7 @@ class CircleSyncWorker @AssistedInject constructor(
         fun schedule(context: Context, intervalMinutes: Int) {
             val safeMinutes = intervalMinutes.coerceIn(15, 120).toLong()
             val constraints = Constraints.Builder()
-                .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+                .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
             val request = PeriodicWorkRequestBuilder<CircleSyncWorker>(safeMinutes, TimeUnit.MINUTES)
                 .setConstraints(constraints)

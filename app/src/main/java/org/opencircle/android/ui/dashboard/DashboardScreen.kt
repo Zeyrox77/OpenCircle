@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.DirectionsWalk
 import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.BatteryAlert
 import androidx.compose.material.icons.outlined.BatteryChargingFull
@@ -79,6 +80,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
@@ -91,6 +93,7 @@ import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DashboardConfig
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.MotionMode
 import org.opencircle.core.model.ProviderMode
 import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.core.model.SyncStatus
@@ -119,6 +122,9 @@ data class DashboardUiState(
     val syncStatus: SyncStatus = SyncStatus.Idle,
     val shareOwnLocation: Boolean = false,
     val locationUploadStatus: LocationUploadStatus = LocationUploadStatus.Disabled,
+    val motionMode: MotionMode = MotionMode.MOVING,
+    val foregroundSyncSeconds: Int = 15,
+    val selfMemberId: String? = null,
     val lowBatteryCount: Int = 0,
     val drivingCount: Int = 0
 )
@@ -133,13 +139,28 @@ class DashboardViewModel @Inject constructor(
     private val syncCoordinator: CircleSyncCoordinator
 ) : ViewModel() {
 
+    private val signedInUserId = MutableStateFlow<String?>(null)
+
+    private val syncStateFlow = combine(
+        syncCoordinator.syncStatus,
+        syncCoordinator.locationUploadStatus,
+        syncCoordinator.motionMode,
+        signedInUserId
+    ) { sync, upload, motion, uid -> QuadSync(sync, upload, motion, uid) }
+
+    private data class QuadSync(
+        val sync: SyncStatus,
+        val upload: LocationUploadStatus,
+        val motion: MotionMode,
+        val uid: String?
+    )
+
     val uiState: StateFlow<DashboardUiState> = combine(
         combine(circleDao.observeAll(), memberDao.observeAll(), placeDao.observeAll()) { c, m, p -> Triple(c, m, p) },
         notificationDao.observeAll(),
         preferencesRepository.preferencesFlow,
-        syncCoordinator.syncStatus,
-        syncCoordinator.locationUploadStatus
-    ) { db, notifEntities, prefs, sync, upload ->
+        syncStateFlow
+    ) { db, notifEntities, prefs, syncData ->
         val (circles, members, places) = db
         val domainCircles = circles.map { it.toDomain() }
         val activeCircle = domainCircles.firstOrNull { it.id == prefs.activeCircleId } ?: domainCircles.firstOrNull()
@@ -147,6 +168,7 @@ class DashboardViewModel @Inject constructor(
         val circleMembers = members.filter { cid == null || it.circleId == cid }.map { it.toDomain() }
         val circlePlacesCount = places.count { cid == null || it.circleId == cid }
         val notifs = notifEntities.map { it.toDomain() }
+        val selfId = if (prefs.providerMode == ProviderMode.DEMO) "demo-m-alex" else syncData.uid
 
         DashboardUiState(
             circles = domainCircles,
@@ -158,9 +180,12 @@ class DashboardViewModel @Inject constructor(
             providerMode = prefs.providerMode,
             distanceUnit = prefs.distanceUnit,
             config = prefs.dashboardConfig,
-            syncStatus = sync,
+            syncStatus = syncData.sync,
             shareOwnLocation = prefs.shareOwnLocation,
-            locationUploadStatus = upload,
+            locationUploadStatus = syncData.upload,
+            motionMode = syncData.motion,
+            foregroundSyncSeconds = prefs.foregroundSyncIntervalSeconds,
+            selfMemberId = selfId,
             lowBatteryCount = circleMembers.count {
                 (it.batteryPercent ?: 100) <= prefs.alertSettings.lowBatteryThresholdPercent && !it.isCharging
             },
@@ -170,6 +195,7 @@ class DashboardViewModel @Inject constructor(
 
     init {
         viewModelScope.launch {
+            signedInUserId.value = preferencesRepository.getSignedInUserId()
             syncCoordinator.syncIfStale()
         }
     }
@@ -234,6 +260,15 @@ fun DashboardScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) {
         readiness = BackgroundReadinessHelper.check(context)
+    }
+
+    val activityRecognitionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        readiness = BackgroundReadinessHelper.check(context)
+        if (state.shareOwnLocation) {
+            runCatching { LocationSharingService.start(context) }
+        }
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -337,10 +372,10 @@ fun DashboardScreen(
                         )
                     }
                     val syncLabel = when (val s = state.syncStatus) {
-                        is SyncStatus.Success -> "Synced ${GeoMath.formatRelativeTime(s.syncedAtMillis)}"
+                        is SyncStatus.Success -> "Synced ${GeoMath.formatRelativeTime(s.syncedAtMillis)} • Live ${state.foregroundSyncSeconds}s"
                         is SyncStatus.Failed -> "Sync issue (${s.code})"
                         SyncStatus.Syncing -> "Syncing..."
-                        SyncStatus.Idle -> "Ready"
+                        SyncStatus.Idle -> "Ready • Live ${state.foregroundSyncSeconds}s"
                     }
                     Text(syncLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
@@ -431,7 +466,18 @@ fun DashboardScreen(
                             }
                         }
                         if (state.shareOwnLocation) {
-                            if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.AutoMirrored.Outlined.DirectionsWalk, null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    "Mode: ${state.motionMode.label}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted || !readiness.hasActivityRecognition) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                         AssistChip(
@@ -447,13 +493,20 @@ fun DashboardScreen(
                                             leadingIcon = { Icon(Icons.Outlined.BatteryChargingFull, null, Modifier.size(16.dp)) }
                                         )
                                     }
+                                    if (!readiness.hasActivityRecognition) {
+                                        AssistChip(
+                                            onClick = { activityRecognitionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION) },
+                                            label = { Text("Motion Sensor") },
+                                            leadingIcon = { Icon(Icons.AutoMirrored.Outlined.DirectionsWalk, null, Modifier.size(16.dp)) }
+                                        )
+                                    }
                                 }
                             } else {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Icon(Icons.Outlined.CheckCircle, null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.primary)
                                     Spacer(Modifier.width(6.dp))
                                     Text(
-                                        "Background & Battery: Ready",
+                                        "Background, Battery & Motion: Ready",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.primary
                                     )
@@ -567,11 +620,19 @@ fun DashboardScreen(
                         )
                     }
                 }
+                val selfLoc = state.selfMemberId?.let { sid -> state.members.firstOrNull { it.id == sid }?.location }
                 items(state.members, key = { "${it.circleId}:${it.id}" }) { member ->
+                    val dist = if (member.id != state.selfMemberId && selfLoc != null && member.location != null) {
+                        GeoMath.haversineDistanceMeters(
+                            selfLoc.latitude, selfLoc.longitude,
+                            member.location!!.latitude, member.location!!.longitude
+                        ).takeIf { it >= 25.0 }
+                    } else null
                     MemberListCard(
                         member = member,
                         unit = state.distanceUnit,
-                        onClick = { onOpenMemberDetail(member.id) }
+                        onClick = { onOpenMemberDetail(member.id) },
+                        distanceFromUserMeters = dist
                     )
                 }
             }
@@ -602,7 +663,7 @@ fun DashboardScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.3 Location Sync Report")
+                appendLine("OpenCircle v0.1.4 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")

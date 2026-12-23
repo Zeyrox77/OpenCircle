@@ -414,7 +414,7 @@ class Life360RestProviderTest {
         )
         val ceSource = gpi.getHeader("ce-source").orEmpty()
         assertTrue("Expected ce-source starting with /ANDROID/15/, got: $ceSource", ceSource.startsWith("/ANDROID/15/"))
-        assertTrue("Expected ce-source ending with /0.1.3, got: $ceSource", ceSource.endsWith("/0.1.3"))
+        assertTrue("Expected ce-source ending with /0.1.4, got: $ceSource", ceSource.endsWith("/0.1.4"))
         assertEquals("application/json", gpi.getHeader("Content-Type"))
 
         val gpiJson = Json.parseToJsonElement(gpi.body.readUtf8()).jsonObject
@@ -610,5 +610,24 @@ class Life360RestProviderTest {
             "HTTP 400: Missing or invalid CloudEvent header (ce-specversion must not be blank)",
             res.data.gpi2StatusSummary
         )
+    }
+
+    @Test
+    fun startSmartRealTime_postsExpectedJsonPayloadAndHeaders() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("[]"))
+        val res = provider.startSmartRealTime("circle-99")
+        assertTrue(res is AppResult.Success)
+        assertTrue((res as AppResult.Success).data)
+
+        val req = server.takeRequest()
+        assertEquals("POST", req.method)
+        assertEquals("/v3/circles/circle-99/smartRealTime/start", req.path)
+        assertEquals("Bearer test-bearer-token", req.getHeader("Authorization"))
+        assertEquals("test-device-uuid", req.getHeader("X-Device-Id"))
+        assertTrue(!req.getHeader("X-Request-Id").isNullOrBlank())
+        assertEquals("application/json", req.getHeader("Content-Type"))
+        val body = Json.parseToJsonElement(req.body.readUtf8()).jsonObject
+        assertEquals("", body["ip_address"]!!.jsonPrimitive.content)
+        assertFalse(body["requestTrace"]!!.jsonPrimitive.boolean)
     }
 }

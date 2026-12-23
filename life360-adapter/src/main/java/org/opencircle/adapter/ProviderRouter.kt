@@ -87,6 +87,8 @@ class ProviderRouter @Inject constructor(
         resolveActiveProvider().requestLocationUpdate(circleId, memberId)
     override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport> =
         resolveActiveProvider().publishOwnLocation(telemetry)
+    override suspend fun startSmartRealTime(circleId: String): AppResult<Boolean> =
+        resolveActiveProvider().startSmartRealTime(circleId)
 
     private class MisconfiguredProvider(private val reason: String) : CircleDataProvider {
         override val providerMode: ProviderMode = ProviderMode.CUSTOM_ENDPOINT

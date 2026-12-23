@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.DirectionsWalk
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudSync
@@ -76,6 +77,7 @@ import org.opencircle.core.model.AlertSettings
 import org.opencircle.core.model.DashboardConfig
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.MotionMode
 import org.opencircle.core.model.ProviderMode
 import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.core.model.ThemeMode
@@ -109,6 +111,7 @@ class SettingsViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
     val locationUploadStatus: StateFlow<LocationUploadStatus> = syncCoordinator.locationUploadStatus
+    val motionMode: StateFlow<MotionMode> = syncCoordinator.motionMode
 
     fun maskedLife360Preview(): String? = credentialStore.maskedLife360Preview()
     fun maskedCustomPreview(): String? = credentialStore.maskedCustomPreview()
@@ -142,6 +145,23 @@ class SettingsViewModel @Inject constructor(
 
     fun setLocationPublishIntervalSeconds(seconds: Int) {
         viewModelScope.launch { preferencesRepository.setLocationPublishIntervalSeconds(seconds) }
+    }
+
+    fun setAdaptiveMotionTracking(context: Context, enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setAdaptiveMotionTracking(enabled)
+            if (preferences.value.shareOwnLocation) {
+                runCatching { LocationSharingService.start(context) }
+            }
+        }
+    }
+
+    fun setForegroundSyncIntervalSeconds(seconds: Int) {
+        viewModelScope.launch { preferencesRepository.setForegroundSyncIntervalSeconds(seconds) }
+    }
+
+    fun setSmartRealTimeWakeEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferencesRepository.setSmartRealTimeWakeEnabled(enabled) }
     }
 
     fun sendLocationNow() {
@@ -186,6 +206,7 @@ fun SettingsScreen(
 ) {
     val prefs by viewModel.preferences.collectAsStateWithLifecycle()
     val uploadStatus by viewModel.locationUploadStatus.collectAsStateWithLifecycle()
+    val motionMode by viewModel.motionMode.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -211,6 +232,15 @@ fun SettingsScreen(
         contract = ActivityResultContracts.RequestPermission()
     ) {
         readiness = BackgroundReadinessHelper.check(context)
+    }
+
+    val activityRecognitionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        readiness = BackgroundReadinessHelper.check(context)
+        if (prefs.shareOwnLocation) {
+            runCatching { LocationSharingService.start(context) }
+        }
     }
 
     val locationPermissionLauncher = rememberLauncherForActivityResult(
@@ -304,6 +334,20 @@ fun SettingsScreen(
                             viewModel.setShareOwnLocation(context, false)
                         }
                     }
+                    ToggleRow("Adaptive motion battery saver", prefs.adaptiveMotionTracking) { enable ->
+                        viewModel.setAdaptiveMotionTracking(context, enable)
+                    }
+                    if (prefs.shareOwnLocation) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.AutoMirrored.Outlined.DirectionsWalk, null, tint = MaterialTheme.colorScheme.primary)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                "Active tracking profile: ${motionMode.label}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     var publishIntervalDraft by remember(prefs.locationPublishIntervalSeconds) {
                         mutableFloatStateOf(prefs.locationPublishIntervalSeconds.toFloat())
                     }
@@ -364,7 +408,7 @@ fun SettingsScreen(
                             }
                         }
                     }
-                    if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
+                    if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted || !readiness.hasActivityRecognition) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 AssistChip(
@@ -380,13 +424,20 @@ fun SettingsScreen(
                                     leadingIcon = { Icon(Icons.Outlined.BatteryChargingFull, null, Modifier.width(16.dp)) }
                                 )
                             }
+                            if (!readiness.hasActivityRecognition) {
+                                AssistChip(
+                                    onClick = { activityRecognitionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION) },
+                                    label = { Text("Motion Sensor (Eco)") },
+                                    leadingIcon = { Icon(Icons.AutoMirrored.Outlined.DirectionsWalk, null, Modifier.width(16.dp)) }
+                                )
+                            }
                         }
                     } else {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Outlined.CheckCircle, null, tint = MaterialTheme.colorScheme.primary)
                             Spacer(Modifier.width(6.dp))
                             Text(
-                                "Background location & Unrestricted battery ready",
+                                "Background, Battery & Motion ready",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.primary
                             )
@@ -462,6 +513,19 @@ fun SettingsScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Sync & Local Alert Rules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
+                    Text("Live foreground refresh:", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(10, 15, 20, 30, 45).forEach { sec ->
+                            FilterChip(
+                                selected = prefs.foregroundSyncIntervalSeconds == sec,
+                                onClick = { viewModel.setForegroundSyncIntervalSeconds(sec) },
+                                label = { Text("${sec}s") }
+                            )
+                        }
+                    }
+                    ToggleRow("Smart Real-Time circle wake on open", prefs.smartRealTimeWakeEnabled) {
+                        viewModel.setSmartRealTimeWakeEnabled(it)
+                    }
                     var syncIntervalDraft by remember(prefs.syncIntervalMinutes) {
                         mutableFloatStateOf(prefs.syncIntervalMinutes.toFloat())
                     }
@@ -531,7 +595,7 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "OpenCircle v0.1.3 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
+                        "OpenCircle v0.1.4 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -559,7 +623,7 @@ fun SettingsScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.3 Location Sync Report")
+                appendLine("OpenCircle v0.1.4 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")

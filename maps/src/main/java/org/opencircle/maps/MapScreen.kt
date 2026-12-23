@@ -1,5 +1,6 @@
 package org.opencircle.maps
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color as AndroidColor
@@ -7,8 +8,11 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,17 +21,21 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material.icons.outlined.Navigation
 import androidx.compose.material.icons.outlined.Place
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Timeline
@@ -42,7 +50,9 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,10 +98,15 @@ import org.opencircle.core.geo.GeoMath
 import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DistanceUnit
-import org.opencircle.core.model.LocationHistoryPoint
 import org.opencircle.core.model.MapStyle
+import org.opencircle.core.model.MemberLocation
+import org.opencircle.core.model.MotionMode
 import org.opencircle.core.model.Place
 import org.opencircle.core.model.SyncStatus
+import org.opencircle.core.model.ThemeMode
+import org.opencircle.core.model.TrailSegment
+import org.opencircle.core.result.AppResult
+import org.opencircle.location.analytics.TrailProcessor
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.storage.db.CircleDao
 import org.opencircle.storage.db.LocationHistoryDao
@@ -113,6 +129,13 @@ import javax.inject.Inject
 import kotlin.math.cos
 import kotlin.math.sin
 
+enum class TrailWindow(val label: String, val millis: Long) {
+    H2("2h", 2 * 3600_000L),
+    H6("6h", 6 * 3600_000L),
+    H24("24h", 24 * 3600_000L),
+    H48("48h", 48 * 3600_000L)
+}
+
 data class MapUiState(
     val circles: List<Circle> = emptyList(),
     val activeCircleId: String? = null,
@@ -120,12 +143,19 @@ data class MapUiState(
     val members: List<CircleMember> = emptyList(),
     val places: List<Place> = emptyList(),
     val selectedMember: CircleMember? = null,
-    val selectedMemberTrail: List<LocationHistoryPoint> = emptyList(),
-    val mapStyle: MapStyle = MapStyle.OSM_STANDARD,
+    val selfLocation: MemberLocation? = null,
+    val trailSegments: List<TrailSegment> = emptyList(),
+    val trailWindow: TrailWindow = TrailWindow.H6,
+    val mapStyle: MapStyle = MapStyle.OSM_AUTO,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val showGeofences: Boolean = true,
     val showTrail: Boolean = true,
     val distanceUnit: DistanceUnit = DistanceUnit.METRIC,
-    val isSyncing: Boolean = false
+    val isSyncing: Boolean = false,
+    val syncStatus: SyncStatus = SyncStatus.Idle,
+    val motionMode: MotionMode = MotionMode.MOVING,
+    val shareOwnLocation: Boolean = false,
+    val foregroundSyncSeconds: Int = 15
 )
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -141,38 +171,84 @@ class MapViewModel @Inject constructor(
     private val selectedMemberId = MutableStateFlow<String?>(null)
     private val showGeofences = MutableStateFlow(true)
     private val showTrail = MutableStateFlow(true)
+    private val trailWindowFlow = MutableStateFlow(TrailWindow.H6)
+    private val signedInUserId = MutableStateFlow<String?>(null)
 
-    private val trailFlow = selectedMemberId.flatMapLatest { id ->
-        if (id.isNullOrBlank()) flowOf(emptyList())
-        else historyDao.observeForMember(id, System.currentTimeMillis() - 48 * 3600_000L)
+    init {
+        viewModelScope.launch {
+            signedInUserId.value = preferencesRepository.getSignedInUserId()
+        }
     }
+
+    private val trailFlow = combine(selectedMemberId, trailWindowFlow) { id, window -> id to window }
+        .flatMapLatest { (id, window) ->
+            if (id.isNullOrBlank()) flowOf(emptyList())
+            else historyDao.observeForMember(id, System.currentTimeMillis() - window.millis)
+        }
+
+    private val controlsFlow = combine(
+        selectedMemberId, showGeofences, showTrail, trailWindowFlow
+    ) { s, g, t, w -> QuadControls(s, g, t, w) }
+
+    private val syncMetaFlow = combine(
+        syncCoordinator.syncStatus, syncCoordinator.motionMode, signedInUserId
+    ) { s, m, uid -> Triple(s, m, uid) }
+
+    private data class QuadControls(
+        val selectedId: String?,
+        val geofences: Boolean,
+        val trail: Boolean,
+        val window: TrailWindow
+    )
 
     val uiState: StateFlow<MapUiState> = combine(
         combine(circleDao.observeAll(), memberDao.observeAll(), placeDao.observeAll()) { c, m, p -> Triple(c, m, p) },
         preferencesRepository.preferencesFlow,
-        combine(selectedMemberId, showGeofences, showTrail) { s, g, t -> Triple(s, g, t) },
+        controlsFlow,
         trailFlow,
-        syncCoordinator.syncStatus
-    ) { dbData, prefs, controls, trailEntities, sync ->
+        syncMetaFlow
+    ) { dbData, prefs, controls, trailEntities, syncMeta ->
         val (circles, members, places) = dbData
         val activeCircle = circles.firstOrNull { it.id == prefs.activeCircleId } ?: circles.firstOrNull()
         val cid = activeCircle?.id
         val circleMembers = members.filter { cid == null || it.circleId == cid }.map { it.toDomain() }
         val circlePlaces = places.filter { cid == null || it.circleId == cid }.map { it.toDomain() }
-        val (selId, geofences, trail) = controls
+        val (sync, motion, selfId) = syncMeta
+        val selectedMember = circleMembers.firstOrNull { it.id == controls.selectedId }
+        val selfMemberId = if (selectedMember?.isSimulated == true || prefs.providerMode.name == "DEMO") {
+            "demo-m-alex"
+        } else {
+            selfId
+        }
+        val selfLoc = selfMemberId?.let { id -> circleMembers.firstOrNull { it.id == id }?.location }
+        val segments = if (selectedMember != null && controls.trail) {
+            TrailProcessor.buildSegments(
+                rawPoints = trailEntities.map { it.toDomain() },
+                liveLocation = selectedMember.location
+            )
+        } else {
+            emptyList()
+        }
         MapUiState(
             circles = circles.map { it.toDomain() },
             activeCircleId = cid,
             circleName = activeCircle?.name ?: "Map",
             members = circleMembers,
             places = circlePlaces,
-            selectedMember = circleMembers.firstOrNull { it.id == selId },
-            selectedMemberTrail = trailEntities.map { it.toDomain() }.sortedBy { it.timestampMillis },
+            selectedMember = selectedMember,
+            selfLocation = selfLoc,
+            trailSegments = segments,
+            trailWindow = controls.window,
             mapStyle = prefs.mapStyle,
-            showGeofences = geofences,
-            showTrail = trail,
+            themeMode = prefs.themeMode,
+            showGeofences = controls.geofences,
+            showTrail = controls.trail,
             distanceUnit = prefs.distanceUnit,
-            isSyncing = sync is SyncStatus.Syncing
+            isSyncing = sync is SyncStatus.Syncing,
+            syncStatus = sync,
+            motionMode = motion,
+            shareOwnLocation = prefs.shareOwnLocation,
+            foregroundSyncSeconds = prefs.foregroundSyncIntervalSeconds
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MapUiState())
 
@@ -183,16 +259,23 @@ class MapViewModel @Inject constructor(
     fun selectMember(memberId: String?) { selectedMemberId.value = memberId }
     fun toggleGeofences() { showGeofences.value = !showGeofences.value }
     fun toggleTrail() { showTrail.value = !showTrail.value }
+    fun setTrailWindow(window: TrailWindow) { trailWindowFlow.value = window }
     fun setMapStyle(style: MapStyle) {
         viewModelScope.launch { preferencesRepository.setMapStyle(style) }
     }
     fun syncNow() {
         viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = false) }
     }
+    suspend fun pingMember(circleId: String, memberId: String): String {
+        return when (val res = syncCoordinator.requestMemberLocationUpdate(circleId, memberId)) {
+            is AppResult.Success -> "Location refresh requested"
+            is AppResult.Error -> res.error.userMessage
+        }
+    }
 }
 
 private fun tileSourceFor(style: MapStyle): OnlineTileSourceBase = when (style) {
-    MapStyle.OSM_STANDARD, MapStyle.OSM_DARK -> TileSourceFactory.MAPNIK
+    MapStyle.OSM_AUTO, MapStyle.OSM_STANDARD, MapStyle.OSM_DARK -> TileSourceFactory.MAPNIK
     MapStyle.OSM_HUMANITARIAN -> XYTileSource(
         "OsmHot", 0, 19, 256, ".png",
         arrayOf("https://a.tile.openstreetmap.fr/hot/", "https://b.tile.openstreetmap.fr/hot/"),
@@ -214,9 +297,20 @@ fun MapScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     var showLayerMenu by remember { mutableStateOf(false) }
     var showCircleMenu by remember { mutableStateOf(false) }
+    var showTrailWindowMenu by remember { mutableStateOf(false) }
     var autoCenteredCircleKey by remember { mutableStateOf<String?>(null) }
+
+    val isSystemDark = isSystemInDarkTheme()
+    val isAppDark = when (state.themeMode) {
+        ThemeMode.SYSTEM -> isSystemDark
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+    val effectiveDarkTiles = state.mapStyle == MapStyle.OSM_DARK ||
+        (state.mapStyle == MapStyle.OSM_AUTO && isAppDark)
 
     // Cache decoded profile photos for osmdroid markers using Coil's shared ImageLoader
     val avatarBitmaps = remember { mutableStateMapOf<String, Bitmap>() }
@@ -310,9 +404,9 @@ fun MapScreen(
                     mv.setTileSource(targetSource)
                 }
                 mv.overlayManager.tilesOverlay.setColorFilter(
-                    if (state.mapStyle == MapStyle.OSM_DARK) TilesOverlay.INVERT_COLORS else null
+                    if (effectiveDarkTiles) TilesOverlay.INVERT_COLORS else null
                 )
-                if (state.mapStyle == MapStyle.OSM_DARK) {
+                if (effectiveDarkTiles) {
                     mv.overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.rgb(15, 23, 42)
                     mv.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.rgb(30, 41, 59)
                 } else {
@@ -342,14 +436,26 @@ fun MapScreen(
                     }
                 }
 
-                // 2. Selected member history trail
-                if (state.showTrail && state.selectedMemberTrail.size >= 2) {
-                    val line = Polyline(mv).apply {
-                        setPoints(state.selectedMemberTrail.map { GeoPoint(it.latitude, it.longitude) })
-                        outlinePaint.color = AndroidColor.rgb(37, 99, 235)
-                        outlinePaint.strokeWidth = 7f
+                // 2. Selected member cleaned & segmented history trails (no cross-map laser lines)
+                if (state.showTrail && state.trailSegments.isNotEmpty()) {
+                    val lastIdx = state.trailSegments.lastIndex
+                    state.trailSegments.forEachIndexed { idx, segment ->
+                        val isLatest = idx == lastIdx
+                        val alpha = if (isLatest) 235 else 155
+                        val baseColor = if (segment.isDriving) {
+                            AndroidColor.argb(alpha, 37, 99, 235) // Royal Blue for driving
+                        } else {
+                            AndroidColor.argb(alpha, 13, 148, 136) // Teal for walking/general
+                        }
+                        val line = Polyline(mv).apply {
+                            setPoints(segment.points.map { GeoPoint(it.latitude, it.longitude) })
+                            outlinePaint.color = baseColor
+                            outlinePaint.strokeWidth = if (segment.isDriving) 8f else 6f
+                            outlinePaint.strokeCap = Paint.Cap.ROUND
+                            outlinePaint.strokeJoin = Paint.Join.ROUND
+                        }
+                        mv.overlays.add(line)
                     }
-                    mv.overlays.add(line)
                 }
 
                 // 3. Member markers with real profile photos + anti-overlap spread
@@ -435,6 +541,28 @@ fun MapScreen(
                     leadingIcon = { Icon(Icons.Outlined.Timeline, null, Modifier.size(16.dp)) }
                 )
             }
+            if (state.showTrail && state.selectedMember != null) {
+                item {
+                    Box {
+                        FilterChip(
+                            selected = true,
+                            onClick = { showTrailWindowMenu = true },
+                            label = { Text("Trail: ${state.trailWindow.label}") }
+                        )
+                        DropdownMenu(expanded = showTrailWindowMenu, onDismissRequest = { showTrailWindowMenu = false }) {
+                            TrailWindow.entries.forEach { w ->
+                                DropdownMenuItem(
+                                    text = { Text("Last ${w.label}") },
+                                    onClick = {
+                                        viewModel.setTrailWindow(w)
+                                        showTrailWindowMenu = false
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
             items(state.members, key = { "${it.circleId}:${it.id}" }) { m ->
                 FilterChip(
                     selected = m.id == state.selectedMember?.id,
@@ -496,10 +624,53 @@ fun MapScreen(
             }
         }
 
-        // Bottom member peek card with real avatar photo
+        // Subtle live status pill
+        Surface(
+            tonalElevation = 3.dp,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(
+                    start = 12.dp,
+                    bottom = if (state.selectedMember != null) 168.dp else 14.dp
+                )
+        ) {
+            val pillText = buildString {
+                if (state.isSyncing) append("Syncing...")
+                else append("Live • ${state.foregroundSyncSeconds}s")
+                if (state.shareOwnLocation) {
+                    append(" • ")
+                    append(
+                        when (state.motionMode) {
+                            MotionMode.STATIONARY -> "Eco"
+                            MotionMode.MOVING -> "Moving"
+                            MotionMode.DRIVING -> "Driving"
+                        }
+                    )
+                }
+            }
+            Text(
+                text = pillText,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
+
+        // Bottom member peek card with real avatar photo, distance, and quick actions
         state.selectedMember?.let { member ->
             val accent = runCatching { Color(AndroidColor.parseColor(member.avatarColorHex)) }
                 .getOrDefault(MaterialTheme.colorScheme.primary)
+            val loc = member.location
+            val distanceFromSelf = if (state.selfLocation != null && loc != null &&
+                (state.selfLocation!!.latitude != loc.latitude || state.selfLocation!!.longitude != loc.longitude)
+            ) {
+                GeoMath.haversineDistanceMeters(
+                    state.selfLocation!!.latitude, state.selfLocation!!.longitude,
+                    loc.latitude, loc.longitude
+                ).takeIf { it >= 25.0 }
+            } else null
+
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                 elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
@@ -508,65 +679,107 @@ fun MapScreen(
                     .fillMaxWidth()
                     .padding(12.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(48.dp)
-                            .border(2.dp, accent, CircleShape)
-                            .padding(2.dp)
-                            .clip(CircleShape)
-                            .background(accent.copy(alpha = 0.2f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(member.initials, color = accent, fontWeight = FontWeight.Bold)
-                        if (!member.avatarUrl.isNullOrBlank()) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(member.avatarUrl)
-                                    .crossfade(true)
-                                    .build(),
-                                contentDescription = member.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .clip(CircleShape)
-                            )
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(48.dp)
+                                .border(2.dp, accent, CircleShape)
+                                .padding(2.dp)
+                                .clip(CircleShape)
+                                .background(accent.copy(alpha = 0.2f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(member.initials, color = accent, fontWeight = FontWeight.Bold)
+                            if (!member.avatarUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(member.avatarUrl)
+                                        .crossfade(true)
+                                        .build(),
+                                    contentDescription = member.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                )
+                            }
                         }
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(member.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        val loc = member.location
-                        Text(
-                            when {
-                                loc?.isDriving == true -> "Driving • ${GeoMath.formatSpeed(loc.speedKmh, state.distanceUnit)}"
-                                !loc?.placeName.isNullOrBlank() -> "At ${loc?.placeName}"
-                                else -> loc?.addressLine ?: "Location unknown"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            "Battery ${member.batteryPercent ?: "?"}% • ${GeoMath.formatRelativeTime(member.lastUpdatedMillis)}",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                        if (!member.locationIssueTitle.isNullOrBlank() || member.isDisconnected) {
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(member.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Text(
-                                member.locationIssueTitle ?: "Device disconnected",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.error
+                                when {
+                                    loc?.isDriving == true -> "Driving • ${GeoMath.formatSpeed(loc.speedKmh, state.distanceUnit)}"
+                                    !loc?.placeName.isNullOrBlank() -> "At ${loc?.placeName}"
+                                    else -> loc?.addressLine ?: "Location unknown"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
+                            val metaLine = buildString {
+                                append("Battery ${member.batteryPercent ?: "?"}%")
+                                append(" • ${GeoMath.formatRelativeTime(member.lastUpdatedMillis)}")
+                                if (distanceFromSelf != null) {
+                                    append(" • ${GeoMath.formatDistance(distanceFromSelf, state.distanceUnit)} away")
+                                }
+                            }
+                            Text(metaLine, style = MaterialTheme.typography.labelSmall)
+                            if (!member.locationIssueTitle.isNullOrBlank() || member.isDisconnected) {
+                                Text(
+                                    member.locationIssueTitle ?: "Device disconnected",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                        IconButton(onClick = { viewModel.selectMember(null) }) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Close")
                         }
                     }
-                    Button(onClick = { onOpenMemberDetail(member.id) }) {
-                        Text("Details")
-                    }
-                    Spacer(Modifier.width(4.dp))
-                    IconButton(onClick = { viewModel.selectMember(null) }) {
-                        Icon(Icons.Outlined.Close, contentDescription = "Close")
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            enabled = loc != null,
+                            onClick = {
+                                if (loc != null) {
+                                    val label = Uri.encode(member.displayName)
+                                    val uri = Uri.parse("geo:${loc.latitude},${loc.longitude}?q=${loc.latitude},${loc.longitude}($label)")
+                                    val intent = Intent(Intent.ACTION_VIEW, uri)
+                                    runCatching { context.startActivity(intent) }
+                                        .onFailure {
+                                            Toast.makeText(context, "No maps app installed", Toast.LENGTH_SHORT).show()
+                                        }
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Outlined.Navigation, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Navigate")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    val msg = viewModel.pingMember(member.circleId, member.id)
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Ping")
+                        }
+                        Button(
+                            onClick = { onOpenMemberDetail(member.id) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Details")
+                        }
                     }
                 }
             }

@@ -26,7 +26,7 @@ class OpenCircleHeadersInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
         val request = chain.request().newBuilder()
             .header("Accept", "application/json")
-            .header("User-Agent", "OpenCircle-Android/0.1.3 (+https://opencircle.org)")
+            .header("User-Agent", "OpenCircle-Android/0.1.4 (+https://opencircle.org)")
             .build()
         return chain.proceed(request)
     }

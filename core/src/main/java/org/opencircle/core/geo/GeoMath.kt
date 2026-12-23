@@ -100,16 +100,31 @@ object HistoryExporter {
         sb.appendLine("""<gpx version="1.1" creator="OpenCircle" xmlns="http://www.topografix.com/GPX/1/1">""")
         sb.appendLine("  <trk>")
         sb.appendLine("    <name>${escapeXml(memberName)} - OpenCircle History</name>")
-        sb.appendLine("    <trkseg>")
-        points.sortedBy { it.timestampMillis }.forEach { pt ->
-            sb.appendLine("""      <trkpt lat="${pt.latitude}" lon="${pt.longitude}">""")
-            sb.appendLine("        <time>${iso.format(Date(pt.timestampMillis))}</time>")
-            if (pt.speedMetersPerSecond > 0f) {
-                sb.appendLine("        <extensions><speed>${pt.speedMetersPerSecond}</speed></extensions>")
+        val sorted = points.sortedBy { it.timestampMillis }
+        if (sorted.isNotEmpty()) {
+            sb.appendLine("    <trkseg>")
+            var prev: LocationHistoryPoint? = null
+            sorted.forEach { pt ->
+                val p = prev
+                if (p != null) {
+                    val dt = (pt.timestampMillis - p.timestampMillis).coerceAtLeast(0L)
+                    val hopDist = GeoMath.haversineDistanceMeters(p.latitude, p.longitude, pt.latitude, pt.longitude)
+                    val speedKmh = if (dt > 0L) GeoMath.metersPerSecondToKmh((hopDist / (dt / 1000.0)).toFloat()) else 0f
+                    if (dt > 20 * 60_000L || hopDist > 2_000.0 || (hopDist > 250.0 && speedKmh > 250f)) {
+                        sb.appendLine("    </trkseg>")
+                        sb.appendLine("    <trkseg>")
+                    }
+                }
+                sb.appendLine("""      <trkpt lat="${pt.latitude}" lon="${pt.longitude}">""")
+                sb.appendLine("        <time>${iso.format(Date(pt.timestampMillis))}</time>")
+                if (pt.speedMetersPerSecond > 0f) {
+                    sb.appendLine("        <extensions><speed>${pt.speedMetersPerSecond}</speed></extensions>")
+                }
+                sb.appendLine("      </trkpt>")
+                prev = pt
             }
-            sb.appendLine("      </trkpt>")
+            sb.appendLine("    </trkseg>")
         }
-        sb.appendLine("    </trkseg>")
         sb.appendLine("  </trk>")
         sb.appendLine("</gpx>")
         return sb.toString()

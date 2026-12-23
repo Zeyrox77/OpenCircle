@@ -27,7 +27,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.MotionMode
 import org.opencircle.core.model.ServerConfirmation
+import org.opencircle.location.device.DeviceMotionMonitor
 import org.opencircle.location.device.DeviceTelemetryProvider
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.storage.prefs.UserPreferencesRepository
@@ -35,6 +37,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 
 /**
@@ -49,12 +52,17 @@ class LocationSharingService : Service(), LocationListener {
     @Inject lateinit var syncCoordinator: CircleSyncCoordinator
     @Inject lateinit var preferencesRepository: UserPreferencesRepository
     @Inject lateinit var publishPolicy: LocationPublishPolicy
+    @Inject lateinit var stateMachine: AdaptiveTrackingStateMachine
+    @Inject lateinit var motionMonitor: DeviceMotionMonitor
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var startupJob: Job? = null
     private var heartbeatJob: Job? = null
     private val callbackPublishInFlight = AtomicBoolean(false)
-    private var minIntervalMs: Long = 60_000L
+    private val lastWakePublishAtMs = AtomicLong(0L)
+    @Volatile private var minIntervalMs: Long = 60_000L
+    @Volatile private var adaptiveTrackingEnabled: Boolean = true
+    @Volatile private var activeProfile: TrackingProfile = AdaptiveTrackingStateMachine().profileFor(MotionMode.MOVING, 60_000L)
     private var locationManager: LocationManager? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -105,7 +113,12 @@ class LocationSharingService : Service(), LocationListener {
         startupJob = serviceScope.launch {
             val prefs = preferencesRepository.current()
             minIntervalMs = prefs.locationPublishIntervalSeconds.coerceIn(30, 300) * 1000L
-            registerLocationListeners()
+            adaptiveTrackingEnabled = prefs.adaptiveMotionTracking
+            val mode = if (adaptiveTrackingEnabled) stateMachine.currentMode() else MotionMode.MOVING
+            activeProfile = stateMachine.profileFor(mode, minIntervalMs)
+            syncCoordinator.updateMotionMode(mode)
+            registerLocationListeners(activeProfile)
+            motionMonitor.start { reason -> onHardwareWake(reason) }
             // Immediate first publish with best GPS/Mock/Fused fix
             val initial = syncCoordinator.publishOwnLocationNow(locationMode = "fore")
             updateStatusNotification(initial)
@@ -115,43 +128,73 @@ class LocationSharingService : Service(), LocationListener {
         return START_STICKY
     }
 
+    private fun onHardwareWake(reason: String) {
+        val now = System.currentTimeMillis()
+        val modeChanged = stateMachine.onHardwareMotionDetected(now, adaptiveTrackingEnabled)
+        val isWifi = reason == "wifi"
+        if (modeChanged) {
+            applyProfile(stateMachine.currentMode())
+        }
+        if (modeChanged || isWifi) {
+            val prevWake = lastWakePublishAtMs.get()
+            if ((now - prevWake) >= SENSOR_WAKE_THROTTLE_MS && lastWakePublishAtMs.compareAndSet(prevWake, now)) {
+                serviceScope.launch {
+                    val result = syncCoordinator.publishOwnLocationNow(locationMode = "fore")
+                    updateStatusNotification(result)
+                }
+            }
+        }
+    }
+
+    private fun applyProfile(mode: MotionMode) {
+        val newProfile = stateMachine.profileFor(mode, minIntervalMs)
+        activeProfile = newProfile
+        syncCoordinator.updateMotionMode(mode)
+        registerLocationListeners(newProfile)
+        if (mode == MotionMode.STATIONARY) {
+            motionMonitor.armSignificantMotion()
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    private fun registerLocationListeners() {
+    private fun registerLocationListeners(profile: TrackingProfile) {
         val lm = locationManager ?: return
         try {
             lm.removeUpdates(this)
-            // Responsive updates for GPS & Fake GPS
+            // GPS & Fake GPS using adaptive profile timing/distance
             if (runCatching { lm.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
                 runCatching {
                     lm.requestLocationUpdates(
                         LocationManager.GPS_PROVIDER,
-                        HIGH_PRIORITY_MIN_TIME_MS,
-                        HIGH_PRIORITY_MIN_DISTANCE_M,
+                        profile.gpsMinTimeMs,
+                        profile.gpsMinDistanceM,
                         this,
                         Looper.getMainLooper()
                     )
                 }
             }
-            // Responsive Fused updates on API 31+
+            // Fused updates on API 31+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
                 runCatching { lm.isProviderEnabled(LocationManager.FUSED_PROVIDER) }.getOrDefault(false)
             ) {
                 runCatching {
                     lm.requestLocationUpdates(
                         LocationManager.FUSED_PROVIDER,
-                        HIGH_PRIORITY_MIN_TIME_MS,
-                        HIGH_PRIORITY_MIN_DISTANCE_M,
+                        profile.fusedMinTimeMs,
+                        profile.fusedMinDistanceM,
                         this,
                         Looper.getMainLooper()
                     )
                 }
             }
-            // Slow fallback for Network (never spams or overwrites GPS/Mock)
-            if (runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)) {
+            // Slow fallback for Network only in MOVING mode (never wastes battery in STATIONARY or DRIVING)
+            if (profile.enableNetworkFallback &&
+                runCatching { lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER) }.getOrDefault(false)
+            ) {
                 runCatching {
                     lm.requestLocationUpdates(
                         LocationManager.NETWORK_PROVIDER,
-                        minIntervalMs,
+                        maxOf(profile.heartbeatIntervalMs, 60_000L),
                         NETWORK_MIN_DISTANCE_M,
                         this,
                         Looper.getMainLooper()
@@ -168,8 +211,12 @@ class LocationSharingService : Service(), LocationListener {
         heartbeatJob?.cancel()
         heartbeatJob = serviceScope.launch {
             while (isActive) {
-                delay(minIntervalMs)
-                if (publishPolicy.isHeartbeatDue(System.currentTimeMillis(), minIntervalMs)) {
+                delay(HEARTBEAT_CHECK_INTERVAL_MS)
+                val now = System.currentTimeMillis()
+                if (stateMachine.evaluateIdleTransition(now, adaptiveTrackingEnabled)) {
+                    applyProfile(stateMachine.currentMode())
+                }
+                if (publishPolicy.isHeartbeatDue(now, activeProfile.heartbeatIntervalMs)) {
                     val result = syncCoordinator.publishOwnLocationNow(locationMode = "srt")
                     updateStatusNotification(result)
                 }
@@ -178,11 +225,17 @@ class LocationSharingService : Service(), LocationListener {
     }
 
     override fun onLocationChanged(location: Location) {
+        val now = System.currentTimeMillis()
         val candidate = telemetryProvider.toCandidate(location, isFreshActive = true)
+        val prevMode = stateMachine.currentMode()
+        val nextMode = stateMachine.onLocationFix(candidate, now, adaptiveTrackingEnabled)
+        if (nextMode != prevMode) {
+            applyProfile(nextMode)
+        }
         val decision = publishPolicy.evaluateIncoming(
             incoming = candidate,
-            nowMillis = System.currentTimeMillis(),
-            configuredIntervalMs = minIntervalMs
+            nowMillis = now,
+            configuredIntervalMs = activeProfile.heartbeatIntervalMs
         )
         if (decision is PublishDecision.Publish) {
             if (!callbackPublishInFlight.compareAndSet(false, true)) return
@@ -202,6 +255,8 @@ class LocationSharingService : Service(), LocationListener {
         isRunning.set(false)
         startupJob?.cancel()
         heartbeatJob?.cancel()
+        motionMonitor.stop()
+        stateMachine.reset()
         runCatching { locationManager?.removeUpdates(this) }
         serviceScope.cancel()
         super.onDestroy()
@@ -220,6 +275,7 @@ class LocationSharingService : Service(), LocationListener {
     }
 
     private fun updateStatusNotification(status: LocationUploadStatus) {
+        val modeSuffix = " • ${stateMachine.currentMode().label}"
         val text = when (status) {
             is LocationUploadStatus.Success -> {
                 val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(status.uploadedAtMillis))
@@ -227,7 +283,7 @@ class LocationSharingService : Service(), LocationListener {
                 if (status.confirmation == ServerConfirmation.MISMATCH_OR_STALE) {
                     "Uploaded ($label) — server position unchanged"
                 } else {
-                    "Shared via $label at $time"
+                    "Shared via $label at $time$modeSuffix"
                 }
             }
             is LocationUploadStatus.Failed -> "Upload issue (${status.code})"
@@ -280,8 +336,8 @@ class LocationSharingService : Service(), LocationListener {
     companion object {
         const val CHANNEL_ID = "opencircle_location_sharing"
         private const val NOTIFICATION_ID = 4201
-        private const val HIGH_PRIORITY_MIN_TIME_MS = 5_000L
-        private const val HIGH_PRIORITY_MIN_DISTANCE_M = 10f
+        private const val HEARTBEAT_CHECK_INTERVAL_MS = 30_000L
+        private const val SENSOR_WAKE_THROTTLE_MS = 10_000L
         private const val NETWORK_MIN_DISTANCE_M = 50f
         const val ACTION_STOP = "org.opencircle.location.sharing.STOP"
 

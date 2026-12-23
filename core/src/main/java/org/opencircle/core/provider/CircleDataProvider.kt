@@ -23,4 +23,5 @@ interface CircleDataProvider {
     suspend fun getPlaces(circleId: String): AppResult<List<Place>>
     suspend fun requestLocationUpdate(circleId: String, memberId: String): AppResult<Boolean>
     suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport>
+    suspend fun startSmartRealTime(circleId: String): AppResult<Boolean> = AppResult.Success(false)
 }

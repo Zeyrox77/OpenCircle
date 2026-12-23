@@ -27,6 +27,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -130,7 +131,7 @@ class MainActivity : ComponentActivity() {
                         else -> {
                             OpenCircleRootNav(
                                 syncCoordinator = syncCoordinator,
-                                shareOwnLocation = prefs.shareOwnLocation
+                                prefs = prefs
                             )
                         }
                     }
@@ -219,18 +220,20 @@ private fun navigateToTopLevelTab(navController: NavHostController, route: Strin
 @Composable
 private fun OpenCircleRootNav(
     syncCoordinator: CircleSyncCoordinator,
-    shareOwnLocation: Boolean
+    prefs: UserPreferences
 ) {
     val navController = rememberNavController()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val backStack by navController.currentBackStackEntryAsState()
     val currentRoute = backStack?.destination?.route
+    val latestRoute by rememberUpdatedState(currentRoute)
+    val latestPrefs by rememberUpdatedState(prefs)
 
     // Ensure foreground sharing service is running when the user returns to the app
-    LaunchedEffect(lifecycleOwner, shareOwnLocation) {
+    LaunchedEffect(lifecycleOwner, prefs.shareOwnLocation) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            if (shareOwnLocation &&
+            if (prefs.shareOwnLocation &&
                 BackgroundReadinessHelper.check(context).hasForegroundLocation &&
                 !LocationSharingService.isRunning.get()
             ) {
@@ -239,13 +242,41 @@ private fun OpenCircleRootNav(
         }
     }
 
-    // Foreground live refresh every 45s while the app is visible
+    // Immediate foreground sync + Smart Real-Time wake + adaptive screen-aware polling
     LaunchedEffect(lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            syncCoordinator.syncIfStale(maxAgeMillis = 8_000L)
+            if (latestPrefs.smartRealTimeWakeEnabled) {
+                val woke = syncCoordinator.wakeActiveCircleIfDue()
+                if (woke) {
+                    delay(4_000L)
+                    syncCoordinator.syncAll(postSystemNotifications = true)
+                }
+            }
             while (isActive) {
-                delay(45_000L)
+                val route = latestRoute
+                val isMapVisible = route == Routes.MAP || route?.startsWith("map") == true
+                val isPrimaryScreen = route == Routes.DASHBOARD ||
+                    route == Routes.MEMBERS ||
+                    route?.startsWith("member/") == true
+                val waitMs = syncCoordinator.recommendedForegroundIntervalMillis(
+                    isMapVisible = isMapVisible,
+                    isPrimaryScreen = isPrimaryScreen,
+                    configuredSeconds = latestPrefs.foregroundSyncIntervalSeconds
+                )
+                delay(waitMs)
                 syncCoordinator.syncAll(postSystemNotifications = true)
             }
+        }
+    }
+
+    // Wake and refresh immediately whenever navigating onto the live Map
+    LaunchedEffect(currentRoute) {
+        if (currentRoute == Routes.MAP || currentRoute?.startsWith("map") == true) {
+            if (latestPrefs.smartRealTimeWakeEnabled) {
+                syncCoordinator.wakeActiveCircleIfDue()
+            }
+            syncCoordinator.syncIfStale(maxAgeMillis = 5_000L)
         }
     }
 

@@ -149,10 +149,30 @@ enum class ThemeMode {
 
 @Serializable
 enum class MapStyle(val label: String) {
+    OSM_AUTO("Auto (Follow Theme)"),
     OSM_STANDARD("OpenStreetMap"),
     OSM_DARK("OpenStreetMap Dark"),
     OSM_HUMANITARIAN("Humanitarian"),
     OPEN_TOPO("Topographic")
+}
+
+@Serializable
+enum class MotionMode(val label: String) {
+    STATIONARY("Stationary • Eco"),
+    MOVING("Moving • Live"),
+    DRIVING("Driving • High-Precision")
+}
+
+@Serializable
+data class TrailSegment(
+    val points: List<LocationHistoryPoint>,
+    val isDriving: Boolean,
+    val totalDistanceMeters: Double,
+    val maxSpeedKmh: Float,
+    val startTimeMillis: Long,
+    val endTimeMillis: Long
+) {
+    val durationMillis: Long get() = (endTimeMillis - startTimeMillis).coerceAtLeast(0L)
 }
 
 @Serializable
@@ -183,8 +203,11 @@ data class UserPreferences(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColors: Boolean = true,
     val distanceUnit: DistanceUnit = DistanceUnit.METRIC,
-    val mapStyle: MapStyle = MapStyle.OSM_STANDARD,
-    val syncIntervalMinutes: Int = 30,
+    val mapStyle: MapStyle = MapStyle.OSM_AUTO,
+    val syncIntervalMinutes: Int = 15,
+    val foregroundSyncIntervalSeconds: Int = 15,
+    val adaptiveMotionTracking: Boolean = true,
+    val smartRealTimeWakeEnabled: Boolean = true,
     val localHistoryRetentionDays: Int = 0, // 0 = unlimited
     val alertSettings: AlertSettings = AlertSettings(),
     val dashboardConfig: DashboardConfig = DashboardConfig(),

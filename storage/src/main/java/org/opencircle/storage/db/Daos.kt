@@ -119,6 +119,9 @@ interface LocationHistoryDao {
     @Query("DELETE FROM location_history WHERE timestampMillis < :olderThanMillis")
     suspend fun pruneOlderThan(olderThanMillis: Long)
 
+    @Query("DELETE FROM location_history WHERE memberId = :memberId")
+    suspend fun deleteForMember(memberId: String)
+
     @Query("DELETE FROM location_history WHERE circleId LIKE 'demo-%'")
     suspend fun deleteDemoHistory()
 

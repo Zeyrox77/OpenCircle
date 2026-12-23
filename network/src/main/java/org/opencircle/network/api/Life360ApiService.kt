@@ -104,6 +104,15 @@ interface Life360ApiService {
         @Body body: RequestBody
     ): Response<ResponseBody>
 
+    @POST("v3/circles/{circleId}/smartRealTime/start")
+    suspend fun startSmartRealTime(
+        @Header("Authorization") authorization: String,
+        @Path("circleId") circleId: String,
+        @Header("X-Device-Id") deviceId: String,
+        @Header("X-Request-Id") requestId: String,
+        @Body body: RequestBody
+    ): Response<ResponseBody>
+
     @POST
     suspend fun postGpiIngest(
         @Url url: String,

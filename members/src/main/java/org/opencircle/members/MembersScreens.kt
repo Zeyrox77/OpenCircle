@@ -1,6 +1,7 @@
 package org.opencircle.members
 
 import android.content.Intent
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,10 +21,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.DirectionsWalk
 import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.BatteryAlert
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.BatteryStd
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.DirectionsCar
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.History
@@ -33,6 +36,7 @@ import androidx.compose.material.icons.outlined.Place
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Wifi
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -50,6 +54,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -83,8 +88,11 @@ import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.DrivingSummary
 import org.opencircle.core.model.LocationHistoryPoint
+import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.TrailSegment
 import org.opencircle.core.result.AppResult
 import org.opencircle.location.analytics.LocationAnalyticsCalculator
+import org.opencircle.location.analytics.TrailProcessor
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.storage.db.CircleDao
 import org.opencircle.storage.db.LocationHistoryDao
@@ -99,6 +107,7 @@ import javax.inject.Inject
 data class MembersUiState(
     val circleName: String = "",
     val members: List<CircleMember> = emptyList(),
+    val selfMemberId: String? = null,
     val query: String = "",
     val filter: MemberFilter = MemberFilter.ALL,
     val sort: MemberSort = MemberSort.NAME,
@@ -114,18 +123,27 @@ class MembersViewModel @Inject constructor(
     private val queryFlow = MutableStateFlow("")
     private val filterFlow = MutableStateFlow(MemberFilter.ALL)
     private val sortFlow = MutableStateFlow(MemberSort.NAME)
+    private val signedInUserId = MutableStateFlow<String?>(null)
+
+    init {
+        viewModelScope.launch {
+            signedInUserId.value = preferencesRepository.getSignedInUserId()
+        }
+    }
 
     val uiState: StateFlow<MembersUiState> = combine(
         circleDao.observeAll(),
         memberDao.observeAll(),
         preferencesRepository.preferencesFlow,
-        combine(queryFlow, filterFlow, sortFlow) { q, f, s -> Triple(q, f, s) }
-    ) { circles, members, prefs, controls ->
+        combine(queryFlow, filterFlow, sortFlow) { q, f, s -> Triple(q, f, s) },
+        signedInUserId
+    ) { circles, members, prefs, controls, uid ->
         val activeCircle = circles.firstOrNull { it.id == prefs.activeCircleId } ?: circles.firstOrNull()
         val circleMembers = members
             .filter { activeCircle == null || it.circleId == activeCircle.id }
             .map { it.toDomain() }
         val (q, f, s) = controls
+        val selfId = if (prefs.providerMode == ProviderMode.DEMO) "demo-m-alex" else uid
         MembersUiState(
             circleName = activeCircle?.name ?: "All Circles",
             members = MemberFilterSortHelper.apply(
@@ -135,6 +153,7 @@ class MembersViewModel @Inject constructor(
                 sort = s,
                 lowBatteryThreshold = prefs.alertSettings.lowBatteryThresholdPercent
             ),
+            selfMemberId = selfId,
             query = q,
             filter = f,
             sort = s,
@@ -241,11 +260,19 @@ fun MembersScreen(
                     }
                 }
             }
+            val selfLoc = state.selfMemberId?.let { sid -> state.members.firstOrNull { it.id == sid }?.location }
             items(state.members, key = { "${it.circleId}:${it.id}" }) { member ->
+                val dist = if (member.id != state.selfMemberId && selfLoc != null && member.location != null) {
+                    GeoMath.haversineDistanceMeters(
+                        selfLoc.latitude, selfLoc.longitude,
+                        member.location!!.latitude, member.location!!.longitude
+                    ).takeIf { it >= 25.0 }
+                } else null
                 MemberListCard(
                     member = member,
                     unit = state.distanceUnit,
-                    onClick = { onOpenMemberDetail(member.id) }
+                    onClick = { onOpenMemberDetail(member.id) },
+                    distanceFromUserMeters = dist
                 )
             }
         }
@@ -256,7 +283,8 @@ fun MembersScreen(
 fun MemberListCard(
     member: CircleMember,
     unit: DistanceUnit,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    distanceFromUserMeters: Double? = null
 ) {
     val loc = member.location
     val statusText = when {
@@ -331,6 +359,13 @@ fun MemberListCard(
                     }
                     if (member.isWifiConnected) {
                         Icon(Icons.Outlined.Wifi, contentDescription = "Wi-Fi", modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (distanceFromUserMeters != null) {
+                        Text(
+                            GeoMath.formatDistance(distanceFromUserMeters, unit),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                     if (member.isSimulated) {
                         Text("DEMO", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
@@ -587,6 +622,7 @@ data class HistoryUiState(
     val selectedMember: CircleMember? = null,
     val range: HistoryRange = HistoryRange.D7,
     val points: List<LocationHistoryPoint> = emptyList(),
+    val segments: List<TrailSegment> = emptyList(),
     val summary: DrivingSummary? = null,
     val distanceUnit: DistanceUnit = DistanceUnit.METRIC
 )
@@ -622,11 +658,13 @@ class LocationHistoryViewModel @Inject constructor(
         val chosen = allMembers.firstOrNull { it.id == selId } ?: allMembers.firstOrNull()
         if (chosen != null && selId.isBlank()) selectedMemberId.value = chosen.id
         val pts = ptEntities.map { it.toDomain() }
+        val segs = TrailProcessor.buildSegments(pts).sortedByDescending { it.endTimeMillis }
         HistoryUiState(
             members = allMembers,
             selectedMember = chosen,
             range = range,
             points = pts,
+            segments = segs,
             summary = chosen?.let { LocationAnalyticsCalculator.summarize(it.id, pts) },
             distanceUnit = prefs.distanceUnit
         )
@@ -634,6 +672,10 @@ class LocationHistoryViewModel @Inject constructor(
 
     fun selectMember(memberId: String) { selectedMemberId.value = memberId }
     fun selectRange(range: HistoryRange) { selectedRange.value = range }
+    fun clearSelectedMemberHistory() {
+        val id = selectedMemberId.value.ifBlank { return }
+        viewModelScope.launch { historyDao.deleteForMember(id) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -645,6 +687,8 @@ fun LocationHistoryScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val dateFormat = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+    val timeOnlyFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+    var showClearConfirm by remember { mutableStateOf(false) }
 
     Scaffold(
         topBar = {
@@ -658,9 +702,15 @@ fun LocationHistoryScreen(
                 actions = {
                     IconButton(
                         enabled = state.points.isNotEmpty() && state.selectedMember != null,
+                        onClick = { showClearConfirm = true }
+                    ) {
+                        Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear member history")
+                    }
+                    IconButton(
+                        enabled = state.points.isNotEmpty() && state.selectedMember != null,
                         onClick = {
                             val name = state.selectedMember?.displayName ?: "Member"
-                            val gpx = HistoryExporter.toGpx(name, state.points)
+                            val gpx = HistoryExporter.toGpx(name, TrailProcessor.cleanPoints(state.points))
                             val intent = Intent(Intent.ACTION_SEND).apply {
                                 type = "application/gpx+xml"
                                 putExtra(Intent.EXTRA_SUBJECT, "$name - OpenCircle GPX")
@@ -734,6 +784,64 @@ fun LocationHistoryScreen(
                 }
             }
 
+            if (state.segments.isNotEmpty()) {
+                item {
+                    Text(
+                        "Detected Trips (${state.segments.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                items(state.segments, key = { "${it.startTimeMillis}-${it.endTimeMillis}" }) { seg ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                if (seg.isDriving) Icons.Outlined.DirectionsCar else Icons.AutoMirrored.Outlined.DirectionsWalk,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (seg.isDriving) "Drive" else "Walk / Movement",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "${dateFormat.format(Date(seg.startTimeMillis))} – ${timeOnlyFormat.format(Date(seg.endTimeMillis))} • ${GeoMath.formatDuration(seg.durationMillis)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    GeoMath.formatDistance(seg.totalDistanceMeters, state.distanceUnit),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (seg.maxSpeedKmh >= 5f) {
+                                    Text(
+                                        "Max ${GeoMath.formatSpeed(seg.maxSpeedKmh, state.distanceUnit)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                item {
+                    Text(
+                        "Breadcrumbs",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+
             if (state.points.isEmpty()) {
                 item {
                     Card(
@@ -794,5 +902,29 @@ fun LocationHistoryScreen(
                 }
             }
         }
+    }
+
+    if (showClearConfirm) {
+        val memberName = state.selectedMember?.firstName ?: "this member"
+        AlertDialog(
+            onDismissRequest = { showClearConfirm = false },
+            title = { Text("Clear history for $memberName?") },
+            text = {
+                Text(
+                    "This deletes all locally recorded breadcrumbs and detected trips for $memberName from this device.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearConfirm = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showClearConfirm = false
+                    viewModel.clearSelectedMemberHistory()
+                    Toast.makeText(context, "History cleared for $memberName", Toast.LENGTH_SHORT).show()
+                }) { Text("Clear") }
+            }
+        )
     }
 }

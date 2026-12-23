@@ -90,6 +90,17 @@ Crucially, **Home Assistant deprecated and removed its core Life360 integration*
 8. **Compatibility:** Implemented in `Life360RestProvider`, `CircleSyncCoordinator`, `LocationFixSelector`, `LocationPublishPolicy`, `LocationSharingService`, and verified with unit + `MockWebServer` tests.
 9. **Android client fit:** Yes, opt-in via Dashboard/Settings toggle with persistent foreground notification, Stop button, live coordinate/provider readout, server issue badges, and copyable **Location Sync Diagnostics**.
 
+### E3. `POST /v3/circles/{circleId}/smartRealTime/start` (On-Demand Circle Wake)
+1. **What it does:** Asks Life360's backend to wake members in the active circle so they upload fresher positions while the map/app is open.
+2. **How it works (observed in Life360 Android `v26.48.0`):** Standard HTTPS `POST` with JSON body `{"ip_address":"","requestTrace":false}` returning `SmartRealTimeTraceId[]`.
+3. **Officially documented?** No.
+4. **Authorized?** Unofficial; throttled with a 2-minute client-side cooldown per circle in OpenCircle.
+5. **Auth requirements:** Bearer token + `X-Device-Id` + `X-Request-Id`.
+6. **Available data:** HTTP 2xx acknowledgement (best-effort; failures never block UI).
+7. **Limitations:** Live server behavior depends on session permissions and rate limits (`HTTP 429` triggers automatic exponential backoff in `CircleSyncCoordinator`).
+8. **Compatibility:** Wired in `Life360ApiService`, `Life360RestProvider`, `ProviderRouter`, and verified via `MockWebServer` test.
+9. **Android client fit:** Opt-in toggle (`Smart Real-Time circle wake on open`, enabled by default) invoked when opening the app or Map.
+
 ### F. `POST /v3/oauth2/token` (Password Login)
 1. **What it does:** Legacy username/password OAuth token exchange.
 2. **Why NOT implemented in OpenCircle:** Life360 enforces phone verification, MFA/OTP, CAPTCHA, and Cloudflare WAF challenges. Embedding proprietary app OAuth client credentials would also violate ethical & security boundaries. OpenCircle **never** extracts or ships proprietary client secrets.
