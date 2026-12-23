@@ -36,11 +36,16 @@ class LoginViewModel @Inject constructor(
             _uiState.value = LoginUiState(isWorking = true)
             authRepository.configureLife360Token(token)
             val result = syncCoordinator.syncAll(postSystemNotifications = false)
-            if (result is SyncStatus.Failed && result.code == "HTTP_401" && source == TokenSource.WEB_STORAGE) {
+            if (result is SyncStatus.Failed && result.code == "HTTP_401") {
                 authRepository.clearAllCredentialsAndRevertToDemo()
+                val msg = if (source == TokenSource.WEB_STORAGE) {
+                    "Could not read a valid session — please try again or enter the token manually."
+                } else {
+                    "The access token was rejected (HTTP 401). Please check it and try again."
+                }
                 _uiState.value = LoginUiState(
                     isWorking = false,
-                    error = "Could not read a valid session — please try again or enter the token manually.",
+                    error = msg,
                     done = false
                 )
             } else {

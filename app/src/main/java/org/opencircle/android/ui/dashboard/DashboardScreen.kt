@@ -23,6 +23,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowDropDown
 import androidx.compose.material.icons.outlined.BatteryAlert
@@ -40,6 +42,8 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -305,7 +309,15 @@ fun DashboardScreen(
                         }
                     }
                     IconButton(onClick = onOpenNotifications) {
-                        Icon(Icons.Outlined.Notifications, contentDescription = "Alerts")
+                        BadgedBox(
+                            badge = {
+                                if (state.unreadAlerts > 0) {
+                                    Badge { Text("${state.unreadAlerts.coerceAtMost(99)}") }
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Outlined.Notifications, contentDescription = "Alerts")
+                        }
                     }
                     if (state.syncStatus is SyncStatus.Syncing) {
                         CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
@@ -590,7 +602,7 @@ fun DashboardScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.2 Location Sync Report")
+                appendLine("OpenCircle v0.1.3 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -611,7 +623,10 @@ fun DashboardScreen(
                 onDismissRequest = { showDiagnosticsDialog = false },
                 title = { Text("Location Sync Diagnostics") },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         Text(reportText.trim(), style = MaterialTheme.typography.bodySmall)
                         if (diag.serverIssueType?.contains("permission", ignoreCase = true) == true) {
                             Text(

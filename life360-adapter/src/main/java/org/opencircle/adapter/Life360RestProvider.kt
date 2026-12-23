@@ -3,6 +3,7 @@ package org.opencircle.adapter
 import kotlinx.coroutines.delay
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -13,7 +14,6 @@ import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -38,7 +38,10 @@ import org.opencircle.network.dto.MemberDto
 import org.opencircle.network.dto.PlaceDto
 import retrofit2.Response
 import java.io.IOException
+import java.net.URLEncoder
 import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
@@ -314,14 +317,22 @@ class Life360RestProvider(
         val url = gpi2IngestUrl ?: return "skipped"
         if (telemetry.userId.isNullOrBlank()) return "skipped (no userId)"
         return try {
-            val nowIso = Instant.ofEpochMilli(telemetry.timestampMillis.takeIf { it > 0L } ?: System.currentTimeMillis()).toString()
-            val payload = buildGpi2IngestPayload(telemetry, deviceId, nowIso)
+            val ts = telemetry.timestampMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val nowIso = formatIsoUtcMillis(ts)
+            val ceSource = buildCloudEventSource(telemetry)
+            val ceId = UUID.randomUUID().toString()
+            val payload = buildGpi2IngestPayload(telemetry, deviceId, nowIso, ceSource)
             val resp = apiService.postGpiIngest(
                 url = url,
                 authorization = auth,
+                ceSpecVersion = "1.0",
+                ceType = "com.life360.device.gpi.v1",
+                ceId = ceId,
+                ceTime = nowIso,
+                ceSource = ceSource,
                 deviceId = deviceId,
                 requestId = UUID.randomUUID().toString(),
-                body = payload.toRequestBody(JSON_MEDIA_TYPE)
+                body = payload.toByteArray(Charsets.UTF_8).toRequestBody(JSON_EXACT_MEDIA_TYPE)
             )
             if (resp.isSuccessful) {
                 val body = runCatching { resp.body()?.use { it.string() }.orEmpty().trim() }.getOrDefault("")
@@ -436,10 +447,40 @@ class Life360RestProvider(
 
     private fun extractJsonErrorMessage(jsonBody: String): String? {
         return runCatching {
-            val obj = Json.parseToJsonElement(jsonBody).jsonObject
-            val candidate = obj["errorMessage"]?.jsonPrimitive?.contentOrNull
-                ?: obj["error"]?.jsonPrimitive?.contentOrNull
-            candidate?.trim()?.takeIf { it.isNotEmpty() }
+            val obj = Json.parseToJsonElement(jsonBody) as? JsonObject ?: return@runCatching null
+
+            val directErrorMessage = (obj["errorMessage"] as? JsonPrimitive)?.contentOrNull
+                ?.trim()?.takeIf { it.isNotEmpty() }
+            if (directErrorMessage != null) return@runCatching directErrorMessage
+
+            when (val errorElem = obj["error"]) {
+                is JsonPrimitive -> {
+                    errorElem.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }?.let { return@runCatching it }
+                }
+                is JsonObject -> {
+                    val msg = (errorElem["message"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    val reason = ((errorElem["errors"] as? JsonArray)?.firstOrNull() as? JsonObject)
+                        ?.get("reason")?.let { it as? JsonPrimitive }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    val formatted = when {
+                        msg != null && reason != null -> "$msg ($reason)"
+                        msg != null -> msg
+                        reason != null -> reason
+                        else -> null
+                    }
+                    if (formatted != null) return@runCatching formatted
+                }
+                else -> Unit
+            }
+
+            val topMessage = (obj["message"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val topReason = ((obj["errors"] as? JsonArray)?.firstOrNull() as? JsonObject)
+                ?.get("reason")?.let { it as? JsonPrimitive }?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            when {
+                topMessage != null && topReason != null -> "$topMessage ($topReason)"
+                topReason != null -> topReason
+                topMessage != null -> topMessage
+                else -> null
+            }
         }.getOrNull()
     }
 
@@ -563,8 +604,23 @@ class Life360RestProvider(
     }
 
     companion object {
-        private const val APP_VERSION = "0.1.2"
+        private const val APP_VERSION = "0.1.3"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val JSON_EXACT_MEDIA_TYPE = "application/json".toMediaType()
+        private val ISO_UTC_MILLIS: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
+
+        internal fun formatIsoUtcMillis(epochMillis: Long): String =
+            ISO_UTC_MILLIS.format(Instant.ofEpochMilli(epochMillis))
+
+        private fun urlEncodeSegment(value: String): String =
+            URLEncoder.encode(value, "UTF-8")
+
+        internal fun buildCloudEventSource(telemetry: DeviceTelemetry): String {
+            val safeOs = telemetry.osVersion.ifBlank { "14" }.take(32)
+            val safeModel = telemetry.deviceModel.ifBlank { "Android" }.take(64)
+            return "/ANDROID/${urlEncodeSegment(safeOs)}/${urlEncodeSegment(safeModel)}/${urlEncodeSegment(APP_VERSION)}"
+        }
 
         internal fun normalizeAvatarUrl(raw: String?): String? {
             val trimmed = raw?.trim().orEmpty()
@@ -631,10 +687,9 @@ class Life360RestProvider(
         internal fun buildGpi2IngestPayload(
             telemetry: DeviceTelemetry,
             deviceId: String,
-            nowIso: String
+            nowIso: String,
+            ceSource: String = buildCloudEventSource(telemetry)
         ): String {
-            val safeModel = telemetry.deviceModel.ifBlank { "Android" }.replace("/", "_")
-            val source = "/Android/$APP_VERSION/$safeModel/$deviceId"
             val userId = telemetry.userId.orEmpty()
             val safeAccuracy = telemetry.accuracyMeters
                 .takeIf { it.isFinite() && it > 0f }
@@ -647,82 +702,84 @@ class Life360RestProvider(
                 ?.toDouble()
                 ?: 0.0
             val safeAltitude = telemetry.altitudeMeters.takeIf { it.isFinite() } ?: 0.0
-            val envelopeId = UUID.randomUUID().toString()
-            val eventId = UUID.randomUUID().toString()
 
-            val envelope = buildJsonObject {
-                put("specversion", "1.0")
-                put("id", envelopeId)
-                put("time", nowIso)
-                put("type", "com.life360.device.gpi.v1")
-                put("source", source)
-                put("subject", userId)
-                putJsonObject("data") {
-                    putJsonArray("events") {
-                        add(
-                            buildJsonObject {
-                                put("id", eventId)
-                                put("time", nowIso)
-                                put("source", source)
-                                put("subject", userId)
-                                put("type", "com.life360.device.state.v2")
-                                putJsonArray("allowList") {
-                                    telemetry.circleIds.distinct().forEach { cid ->
-                                        add(
-                                            buildJsonObject {
-                                                put("id", cid)
-                                                put("type", "CIRCLE")
-                                            }
-                                        )
+            val body = buildJsonObject {
+                putJsonArray("events") {
+                    // 1. Location event
+                    add(
+                        buildJsonObject {
+                            put("id", UUID.randomUUID().toString())
+                            put("source", ceSource)
+                            put("subject", userId)
+                            put("deviceId", deviceId)
+                            put("time", nowIso)
+                            put("type", "com.life360.device.device-location.v1")
+                            putJsonObject("data") {
+                                putJsonObject("location") {
+                                    putJsonObject("coordinate") {
+                                        put("latitude", telemetry.latitude)
+                                        put("longitude", telemetry.longitude)
                                     }
-                                }
-                                put("deviceId", deviceId)
-                                put("deviceOwnerId", userId)
-                                putJsonObject("data") {
-                                    put("stateType", "LIFE_360")
-                                    put("cloudType", "com.life360.device.state.v2")
-                                    putJsonObject("state") {
-                                        putJsonObject("location") {
-                                            putJsonObject("coordinate") {
-                                                put("latitude", telemetry.latitude)
-                                                put("longitude", telemetry.longitude)
-                                            }
-                                            putJsonObject("accuracy") {
-                                                put("horizontal", safeAccuracy)
-                                                put("vertical", safeAccuracy.coerceAtLeast(5.0))
-                                            }
-                                            putJsonObject("altitude") {
-                                                put("value", safeAltitude)
-                                            }
-                                            putJsonObject("speed") {
-                                                put("value", safeSpeed)
-                                                put("accuracy", 1.0)
-                                            }
-                                            if (telemetry.bearingDegrees.isFinite() && telemetry.bearingDegrees >= 0f) {
-                                                putJsonObject("course") {
-                                                    put("value", telemetry.bearingDegrees.toDouble())
-                                                    put("accuracy", 10.0)
-                                                }
-                                            }
-                                            put("algorithm", "CLPv1")
-                                        }
-                                        putJsonObject("power") {
-                                            put("batteryLevel", telemetry.batteryPercent.coerceIn(0, 100))
-                                            put("charging", telemetry.isCharging)
-                                            put("algorithm", "CLPv1")
-                                        }
-                                        putJsonObject("deviceWifi") {
-                                            put("connected", telemetry.isWifiConnected)
-                                            put("ssid", "")
+                                    putJsonObject("accuracy") {
+                                        put("horizontal", safeAccuracy)
+                                        put("vertical", safeAccuracy.coerceAtLeast(5.0))
+                                    }
+                                    putJsonObject("altitude") {
+                                        put("value", safeAltitude)
+                                    }
+                                    putJsonObject("speed") {
+                                        put("value", safeSpeed)
+                                        put("accuracy", 1.0)
+                                    }
+                                    if (telemetry.bearingDegrees.isFinite() && telemetry.bearingDegrees >= 0f) {
+                                        putJsonObject("course") {
+                                            put("value", telemetry.bearingDegrees.toDouble())
+                                            put("accuracy", 10.0)
                                         }
                                     }
+                                    put("algorithm", "CLPv1")
                                 }
                             }
-                        )
-                    }
+                        }
+                    )
+                    // 2. Power event
+                    add(
+                        buildJsonObject {
+                            put("id", UUID.randomUUID().toString())
+                            put("source", ceSource)
+                            put("subject", userId)
+                            put("deviceId", deviceId)
+                            put("time", nowIso)
+                            put("type", "com.life360.device.device-power.v1")
+                            putJsonObject("data") {
+                                putJsonObject("power") {
+                                    put("batteryLevel", telemetry.batteryPercent.coerceIn(0, 100))
+                                    put("charging", telemetry.isCharging)
+                                    put("algorithm", "CLPv1")
+                                }
+                            }
+                        }
+                    )
+                    // 3. Wi-Fi event
+                    add(
+                        buildJsonObject {
+                            put("id", UUID.randomUUID().toString())
+                            put("source", ceSource)
+                            put("subject", userId)
+                            put("deviceId", deviceId)
+                            put("time", nowIso)
+                            put("type", "com.life360.device.device-wifi.v1")
+                            putJsonObject("data") {
+                                putJsonObject("wifi") {
+                                    put("enabled", telemetry.isWifiConnected)
+                                    put("algorithm", "CLPv1")
+                                }
+                            }
+                        }
+                    )
                 }
             }
-            return envelope.toString()
+            return body.toString()
         }
 
         internal fun JsonPrimitive?.asDouble(): Double? =

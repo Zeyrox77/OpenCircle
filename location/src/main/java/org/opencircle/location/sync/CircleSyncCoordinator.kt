@@ -1,6 +1,7 @@
 package org.opencircle.location.sync
 
 import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import androidx.hilt.work.HiltWorker
@@ -317,7 +318,7 @@ class CircleSyncCoordinator @Inject constructor(
                 )
                 // Allow upstream location ingestion pipeline to commit before re-fetching
                 if (!provider.isSimulated) {
-                    delay(1_800L)
+                    delay(2_500L)
                 }
                 syncAll(postSystemNotifications = false)
 
@@ -411,10 +412,15 @@ class CircleSyncCoordinator @Inject constructor(
             .putInt(KEY_WIDGET_MEMBER_COUNT, memberCount)
             .putLong(KEY_WIDGET_UPDATED_MILLIS, updatedMillis)
             .apply()
-        val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE).apply {
-            setPackage(context.packageName)
+        val component = ComponentName(context, "org.opencircle.android.widget.OpenCircleStatusWidget")
+        val ids = runCatching { AppWidgetManager.getInstance(context).getAppWidgetIds(component) }.getOrNull()
+        if (ids != null && ids.isNotEmpty()) {
+            val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_UPDATE).apply {
+                this.component = component
+                putExtra(AppWidgetManager.EXTRA_APPWIDGET_IDS, ids)
+            }
+            runCatching { context.sendBroadcast(intent) }
         }
-        runCatching { context.sendBroadcast(intent) }
     }
 
     suspend fun testConnection(): AppResult<String> {

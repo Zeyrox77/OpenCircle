@@ -2,7 +2,10 @@ package org.opencircle.adapter
 
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.double
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
@@ -400,9 +403,61 @@ class Life360RestProviderTest {
         val gpi = server.takeRequest()
         assertEquals("POST", gpi.method)
         assertEquals("/v1/ingest", gpi.path)
+        assertEquals("1.0", gpi.getHeader("ce-specversion"))
+        assertEquals("com.life360.device.gpi.v1", gpi.getHeader("ce-type"))
+        val ceId = gpi.getHeader("ce-id").orEmpty()
+        assertTrue("Expected UUID ce-id", ceId.isNotBlank() && ceId.contains("-"))
+        val ceTime = gpi.getHeader("ce-time").orEmpty()
+        assertTrue(
+            "Expected ISO-8601 UTC millis ce-time, got: $ceTime",
+            Regex("""\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z""").matches(ceTime)
+        )
+        val ceSource = gpi.getHeader("ce-source").orEmpty()
+        assertTrue("Expected ce-source starting with /ANDROID/15/, got: $ceSource", ceSource.startsWith("/ANDROID/15/"))
+        assertTrue("Expected ce-source ending with /0.1.3, got: $ceSource", ceSource.endsWith("/0.1.3"))
+        assertEquals("application/json", gpi.getHeader("Content-Type"))
+
         val gpiJson = Json.parseToJsonElement(gpi.body.readUtf8()).jsonObject
-        assertEquals("com.life360.device.gpi.v1", gpiJson["type"]!!.jsonPrimitive.content)
-        assertEquals("user-42", gpiJson["subject"]!!.jsonPrimitive.content)
+        val events = gpiJson["events"]!!.jsonArray
+        assertEquals(3, events.size)
+
+        val locEvent = events[0].jsonObject
+        assertEquals("com.life360.device.device-location.v1", locEvent["type"]!!.jsonPrimitive.content)
+        assertEquals(ceSource, locEvent["source"]!!.jsonPrimitive.content)
+        assertEquals("user-42", locEvent["subject"]!!.jsonPrimitive.content)
+        assertEquals("dev-123", locEvent["deviceId"]!!.jsonPrimitive.content)
+        assertEquals(ceTime, locEvent["time"]!!.jsonPrimitive.content)
+        assertTrue(!locEvent["id"]!!.jsonPrimitive.content.isBlank())
+        val locObj = locEvent["data"]!!.jsonObject["location"]!!.jsonObject
+        assertEquals("CLPv1", locObj["algorithm"]!!.jsonPrimitive.content)
+        assertEquals(48.1351, locObj["coordinate"]!!.jsonObject["latitude"]!!.jsonPrimitive.double, 0.0001)
+        assertEquals(11.5820, locObj["coordinate"]!!.jsonObject["longitude"]!!.jsonPrimitive.double, 0.0001)
+        assertEquals(7.5, locObj["accuracy"]!!.jsonObject["horizontal"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(7.5, locObj["accuracy"]!!.jsonObject["vertical"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(520.0, locObj["altitude"]!!.jsonObject["value"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(2.0, locObj["speed"]!!.jsonObject["value"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(1.0, locObj["speed"]!!.jsonObject["accuracy"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(180.0, locObj["course"]!!.jsonObject["value"]!!.jsonPrimitive.double, 0.01)
+        assertEquals(10.0, locObj["course"]!!.jsonObject["accuracy"]!!.jsonPrimitive.double, 0.01)
+
+        val powerEvent = events[1].jsonObject
+        assertEquals("com.life360.device.device-power.v1", powerEvent["type"]!!.jsonPrimitive.content)
+        assertEquals(ceSource, powerEvent["source"]!!.jsonPrimitive.content)
+        assertEquals("user-42", powerEvent["subject"]!!.jsonPrimitive.content)
+        assertEquals("dev-123", powerEvent["deviceId"]!!.jsonPrimitive.content)
+        val powerObj = powerEvent["data"]!!.jsonObject["power"]!!.jsonObject
+        assertEquals(85, powerObj["batteryLevel"]!!.jsonPrimitive.int)
+        assertTrue(powerObj["charging"]!!.jsonPrimitive.boolean)
+        assertEquals("CLPv1", powerObj["algorithm"]!!.jsonPrimitive.content)
+
+        val wifiEvent = events[2].jsonObject
+        assertEquals("com.life360.device.device-wifi.v1", wifiEvent["type"]!!.jsonPrimitive.content)
+        assertEquals(ceSource, wifiEvent["source"]!!.jsonPrimitive.content)
+        assertEquals("user-42", wifiEvent["subject"]!!.jsonPrimitive.content)
+        assertEquals("dev-123", wifiEvent["deviceId"]!!.jsonPrimitive.content)
+        val wifiObj = wifiEvent["data"]!!.jsonObject["wifi"]!!.jsonObject
+        assertTrue(wifiObj["enabled"]!!.jsonPrimitive.boolean)
+        assertEquals("CLPv1", wifiObj["algorithm"]!!.jsonPrimitive.content)
 
         // Second call: skips devices & lpse because marker is cached
         repeat(2) { server.enqueue(MockResponse().setResponseCode(200).setBody("")) }
@@ -517,5 +572,43 @@ class Life360RestProviderTest {
         assertEquals("Location Permissions Off", m.locationIssueTitle)
         assertTrue(m.isDisconnected)
         assertFalse(m.isSimulated)
+    }
+
+    @Test
+    fun publishOwnLocation_extractsNestedGpi2CloudEventError() = runTest {
+        val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+        val api = Retrofit.Builder()
+            .baseUrl(server.url("/"))
+            .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+            .build()
+            .create(Life360ApiService::class.java)
+        val gpiProvider = Life360RestProvider(
+            apiService = api,
+            tokenProvider = { "test-bearer-token" },
+            deviceIdProvider = { "dev-err" },
+            multiStepDelayMs = 0L,
+            locationUploadUrl = server.url("/v4/locations").toString(),
+            gpi2IngestUrl = server.url("/v1/ingest").toString(),
+            enableDeviceRegistration = false
+        )
+        repeat(2) { server.enqueue(MockResponse().setResponseCode(200).setBody("")) }
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(400)
+                .addHeader("Content-Type", "application/json")
+                .setBody("""{"error":{"code":400,"message":"Missing or invalid CloudEvent header","errors":[{"reason":"ce-specversion must not be blank"}]}}""")
+        )
+        val telemetry = DeviceTelemetry(
+            latitude = 48.1, longitude = 11.5, accuracyMeters = 10f,
+            altitudeMeters = 0.0, speedMetersPerSecond = 0f, bearingDegrees = -1f,
+            batteryPercent = 50, isCharging = false, isWifiConnected = true,
+            timestampMillis = 1700000000_000L, locationMode = "srt",
+            userId = "u1", circleIds = listOf("c1")
+        )
+        val res = gpiProvider.publishOwnLocation(telemetry) as AppResult.Success
+        assertEquals(
+            "HTTP 400: Missing or invalid CloudEvent header (ce-specversion must not be blank)",
+            res.data.gpi2StatusSummary
+        )
     }
 }

@@ -51,7 +51,9 @@ class LocationSharingService : Service(), LocationListener {
     @Inject lateinit var publishPolicy: LocationPublishPolicy
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var startupJob: Job? = null
     private var heartbeatJob: Job? = null
+    private val callbackPublishInFlight = AtomicBoolean(false)
     private var minIntervalMs: Long = 60_000L
     private var locationManager: LocationManager? = null
 
@@ -99,7 +101,8 @@ class LocationSharingService : Service(), LocationListener {
             return START_NOT_STICKY
         }
 
-        serviceScope.launch {
+        startupJob?.cancel()
+        startupJob = serviceScope.launch {
             val prefs = preferencesRepository.current()
             minIntervalMs = prefs.locationPublishIntervalSeconds.coerceIn(30, 300) * 1000L
             registerLocationListeners()
@@ -182,16 +185,22 @@ class LocationSharingService : Service(), LocationListener {
             configuredIntervalMs = minIntervalMs
         )
         if (decision is PublishDecision.Publish) {
+            if (!callbackPublishInFlight.compareAndSet(false, true)) return
             serviceScope.launch {
-                val telemetry = telemetryProvider.candidateToTelemetry(candidate, locationMode = decision.locationMode)
-                val result = syncCoordinator.publishAndRefresh(telemetry)
-                updateStatusNotification(result)
+                try {
+                    val telemetry = telemetryProvider.candidateToTelemetry(candidate, locationMode = decision.locationMode)
+                    val result = syncCoordinator.publishAndRefresh(telemetry)
+                    updateStatusNotification(result)
+                } finally {
+                    callbackPublishInFlight.set(false)
+                }
             }
         }
     }
 
     override fun onDestroy() {
         isRunning.set(false)
+        startupJob?.cancel()
         heartbeatJob?.cancel()
         runCatching { locationManager?.removeUpdates(this) }
         serviceScope.cancel()

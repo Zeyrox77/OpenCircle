@@ -17,9 +17,11 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -112,20 +114,25 @@ class MainActivity : ComponentActivity() {
                 themeMode = prefs?.themeMode ?: UserPreferences().themeMode,
                 dynamicColors = prefs?.dynamicColors ?: true
             ) {
-                when {
-                    prefs == null -> {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    when {
+                        prefs == null -> {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
                         }
-                    }
-                    !prefs.privacyConsentAccepted -> {
-                        OnboardingNav()
-                    }
-                    else -> {
-                        OpenCircleRootNav(
-                            syncCoordinator = syncCoordinator,
-                            shareOwnLocation = prefs.shareOwnLocation
-                        )
+                        !prefs.privacyConsentAccepted -> {
+                            OnboardingNav()
+                        }
+                        else -> {
+                            OpenCircleRootNav(
+                                syncCoordinator = syncCoordinator,
+                                shareOwnLocation = prefs.shareOwnLocation
+                            )
+                        }
                     }
                 }
             }

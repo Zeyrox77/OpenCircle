@@ -32,7 +32,6 @@ import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Place
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Share
-import androidx.compose.material.icons.outlined.Sort
 import androidx.compose.material.icons.outlined.Wifi
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -61,7 +60,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -218,6 +216,31 @@ fun MembersScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            if (state.members.isEmpty()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("No matching members", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                if (state.query.isNotBlank() || state.filter != MemberFilter.ALL) {
+                                    "Try clearing your search query or switching the filter chip."
+                                } else {
+                                    "Sync your circle from Home or Map to load member locations."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
             items(state.members, key = { "${it.circleId}:${it.id}" }) { member ->
                 MemberListCard(
                     member = member,
@@ -235,8 +258,6 @@ fun MemberListCard(
     unit: DistanceUnit,
     onClick: () -> Unit
 ) {
-    val accent = runCatching { Color(android.graphics.Color.parseColor(member.avatarColorHex)) }
-        .getOrDefault(MaterialTheme.colorScheme.primary)
     val loc = member.location
     val statusText = when {
         loc?.isDriving == true -> "Driving • ${GeoMath.formatSpeed(loc.speedKmh, unit)}"
@@ -406,8 +427,6 @@ fun MemberDetailScreen(
             return@Scaffold
         }
 
-        val accent = runCatching { Color(android.graphics.Color.parseColor(member.avatarColorHex)) }
-            .getOrDefault(MaterialTheme.colorScheme.primary)
         val loc = member.location
 
         LazyColumn(
@@ -710,6 +729,28 @@ fun LocationHistoryScreen(
                                 Text("Points", style = MaterialTheme.typography.labelSmall)
                                 Text("${s.pointCount}", fontWeight = FontWeight.Bold)
                             }
+                        }
+                    }
+                }
+            }
+
+            if (state.points.isEmpty()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text("No recorded points yet", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Location breadcrumbs recorded on this device will appear here for the selected range.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                 }

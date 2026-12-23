@@ -108,6 +108,11 @@ interface Life360ApiService {
     suspend fun postGpiIngest(
         @Url url: String,
         @Header("Authorization") authorization: String,
+        @Header("ce-specversion") ceSpecVersion: String,
+        @Header("ce-type") ceType: String,
+        @Header("ce-id") ceId: String,
+        @Header("ce-time") ceTime: String,
+        @Header("ce-source") ceSource: String,
         @Header("X-Device-Id") deviceId: String,
         @Header("X-Request-Id") requestId: String,
         @Body body: RequestBody

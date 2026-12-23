@@ -15,7 +15,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
@@ -54,6 +57,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
@@ -431,11 +435,28 @@ private fun CreateLocalPlaceDialog(
     var notifyArrival by remember { mutableStateOf(true) }
     var notifyDeparture by remember { mutableStateOf(true) }
 
+    val parsedLat = latText.trim().replace(',', '.').toDoubleOrNull()
+    val parsedLon = lonText.trim().replace(',', '.').toDoubleOrNull()
+    val coordsInRange = parsedLat != null && parsedLon != null &&
+        parsedLat in -90.0..90.0 && parsedLon in -180.0..180.0 &&
+        !(parsedLat == 0.0 && parsedLon == 0.0)
+    val coordError = when {
+        latText.isBlank() || lonText.isBlank() -> null
+        parsedLat == null || parsedLon == null -> "Enter valid numeric coordinates."
+        parsedLat !in -90.0..90.0 -> "Latitude must be between -90 and 90."
+        parsedLon !in -180.0..180.0 -> "Longitude must be between -180 and 180."
+        parsedLat == 0.0 && parsedLon == 0.0 -> "Coordinates cannot be 0, 0."
+        else -> null
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("New Local Place") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -449,6 +470,8 @@ private fun CreateLocalPlaceDialog(
                         onValueChange = { latText = it },
                         label = { Text("Latitude") },
                         singleLine = true,
+                        isError = parsedLat != null && parsedLat !in -90.0..90.0,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f)
                     )
                     OutlinedTextField(
@@ -456,8 +479,13 @@ private fun CreateLocalPlaceDialog(
                         onValueChange = { lonText = it },
                         label = { Text("Longitude") },
                         singleLine = true,
+                        isError = parsedLon != null && parsedLon !in -180.0..180.0,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         modifier = Modifier.weight(1f)
                     )
+                }
+                coordError?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
                 Text("Geofence radius: ${radius.toInt()} m", style = MaterialTheme.typography.labelMedium)
                 Slider(value = radius, onValueChange = { radius = it }, valueRange = 50f..2000f)
@@ -473,12 +501,14 @@ private fun CreateLocalPlaceDialog(
         },
         confirmButton = {
             Button(
-                enabled = name.isNotBlank() && latText.toDoubleOrNull() != null && lonText.toDoubleOrNull() != null,
+                enabled = name.isNotBlank() && coordsInRange,
                 onClick = {
+                    val lat = parsedLat ?: return@Button
+                    val lon = parsedLon ?: return@Button
                     onCreate(
                         name,
-                        latText.toDouble(),
-                        lonText.toDouble(),
+                        lat,
+                        lon,
                         radius.toDouble(),
                         notifyArrival,
                         notifyDeparture

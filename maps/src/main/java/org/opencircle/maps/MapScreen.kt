@@ -29,10 +29,12 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Place
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Timeline
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -66,8 +68,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
-import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.imageLoader
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -88,6 +90,8 @@ import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.LocationHistoryPoint
 import org.opencircle.core.model.MapStyle
 import org.opencircle.core.model.Place
+import org.opencircle.core.model.SyncStatus
+import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.storage.db.CircleDao
 import org.opencircle.storage.db.LocationHistoryDao
 import org.opencircle.storage.db.MemberDao
@@ -120,7 +124,8 @@ data class MapUiState(
     val mapStyle: MapStyle = MapStyle.OSM_STANDARD,
     val showGeofences: Boolean = true,
     val showTrail: Boolean = true,
-    val distanceUnit: DistanceUnit = DistanceUnit.METRIC
+    val distanceUnit: DistanceUnit = DistanceUnit.METRIC,
+    val isSyncing: Boolean = false
 )
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -130,7 +135,8 @@ class MapViewModel @Inject constructor(
     memberDao: MemberDao,
     placeDao: PlaceDao,
     private val historyDao: LocationHistoryDao,
-    private val preferencesRepository: UserPreferencesRepository
+    private val preferencesRepository: UserPreferencesRepository,
+    private val syncCoordinator: CircleSyncCoordinator
 ) : ViewModel() {
     private val selectedMemberId = MutableStateFlow<String?>(null)
     private val showGeofences = MutableStateFlow(true)
@@ -145,8 +151,9 @@ class MapViewModel @Inject constructor(
         combine(circleDao.observeAll(), memberDao.observeAll(), placeDao.observeAll()) { c, m, p -> Triple(c, m, p) },
         preferencesRepository.preferencesFlow,
         combine(selectedMemberId, showGeofences, showTrail) { s, g, t -> Triple(s, g, t) },
-        trailFlow
-    ) { dbData, prefs, controls, trailEntities ->
+        trailFlow,
+        syncCoordinator.syncStatus
+    ) { dbData, prefs, controls, trailEntities, sync ->
         val (circles, members, places) = dbData
         val activeCircle = circles.firstOrNull { it.id == prefs.activeCircleId } ?: circles.firstOrNull()
         val cid = activeCircle?.id
@@ -164,7 +171,8 @@ class MapViewModel @Inject constructor(
             mapStyle = prefs.mapStyle,
             showGeofences = geofences,
             showTrail = trail,
-            distanceUnit = prefs.distanceUnit
+            distanceUnit = prefs.distanceUnit,
+            isSyncing = sync is SyncStatus.Syncing
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MapUiState())
 
@@ -177,6 +185,9 @@ class MapViewModel @Inject constructor(
     fun toggleTrail() { showTrail.value = !showTrail.value }
     fun setMapStyle(style: MapStyle) {
         viewModelScope.launch { preferencesRepository.setMapStyle(style) }
+    }
+    fun syncNow() {
+        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = false) }
     }
 }
 
@@ -205,12 +216,11 @@ fun MapScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var showLayerMenu by remember { mutableStateOf(false) }
     var showCircleMenu by remember { mutableStateOf(false) }
-    var mapRef by remember { mutableStateOf<MapView?>(null) }
     var autoCenteredCircleKey by remember { mutableStateOf<String?>(null) }
 
-    // Cache decoded profile photos for osmdroid markers
+    // Cache decoded profile photos for osmdroid markers using Coil's shared ImageLoader
     val avatarBitmaps = remember { mutableStateMapOf<String, Bitmap>() }
-    val imageLoader = remember { ImageLoader(context) }
+    val imageLoader = context.imageLoader
 
     LaunchedEffect(state.members) {
         val urls = state.members.mapNotNull { it.avatarUrl }.distinct()
@@ -240,13 +250,11 @@ fun MapScreen(
         MapView(context).apply {
             setMultiTouchControls(true)
             controller.setZoom(13.0)
-            mapRef = this
         }
     }
 
     // Auto-center on real members or focusMemberId whenever circle changes or first fix arrives
     LaunchedEffect(state.activeCircleId, state.members, focusMemberId) {
-        val mv = mapRef ?: return@LaunchedEffect
         val pts = state.members.mapNotNull { it.location }.map { GeoPoint(it.latitude, it.longitude) }
         if (pts.isEmpty()) return@LaunchedEffect
 
@@ -254,8 +262,8 @@ fun MapScreen(
             val target = state.members.firstOrNull { it.id == focusMemberId }?.location
             if (target != null && autoCenteredCircleKey != "focus:$focusMemberId") {
                 autoCenteredCircleKey = "focus:$focusMemberId"
-                mv.post {
-                    mv.controller.animateTo(GeoPoint(target.latitude, target.longitude), 15.0, 450L)
+                mapView.post {
+                    mapView.controller.animateTo(GeoPoint(target.latitude, target.longitude), 15.0, 450L)
                 }
                 return@LaunchedEffect
             }
@@ -264,13 +272,13 @@ fun MapScreen(
         val circleKey = state.activeCircleId ?: "default"
         if (autoCenteredCircleKey != circleKey) {
             autoCenteredCircleKey = circleKey
-            mv.post {
+            mapView.post {
                 if (pts.size >= 2) {
                     val box = BoundingBox.fromGeoPoints(pts)
-                    mv.zoomToBoundingBox(box, true, 120)
+                    mapView.zoomToBoundingBox(box, true, 120)
                 } else {
-                    mv.controller.setZoom(14.5)
-                    mv.controller.setCenter(pts.first())
+                    mapView.controller.setZoom(14.5)
+                    mapView.controller.setCenter(pts.first())
                 }
             }
         }
@@ -304,6 +312,13 @@ fun MapScreen(
                 mv.overlayManager.tilesOverlay.setColorFilter(
                     if (state.mapStyle == MapStyle.OSM_DARK) TilesOverlay.INVERT_COLORS else null
                 )
+                if (state.mapStyle == MapStyle.OSM_DARK) {
+                    mv.overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.rgb(15, 23, 42)
+                    mv.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.rgb(30, 41, 59)
+                } else {
+                    mv.overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.rgb(226, 232, 240)
+                    mv.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.rgb(203, 213, 225)
+                }
 
                 mv.overlays.clear()
                 mv.overlays.add(CopyrightOverlay(context))
@@ -426,7 +441,7 @@ fun MapScreen(
                     onClick = {
                         viewModel.selectMember(m.id)
                         m.location?.let { loc ->
-                            mapRef?.controller?.animateTo(GeoPoint(loc.latitude, loc.longitude), 15.0, 450L)
+                            mapView.controller.animateTo(GeoPoint(loc.latitude, loc.longitude), 15.0, 450L)
                         }
                     },
                     label = { Text(m.firstName.ifBlank { m.displayName }) }
@@ -441,6 +456,15 @@ fun MapScreen(
                 .padding(end = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            SmallFloatingActionButton(
+                onClick = { if (!state.isSyncing) viewModel.syncNow() }
+            ) {
+                if (state.isSyncing) {
+                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Outlined.Sync, contentDescription = "Sync now")
+                }
+            }
             Box {
                 SmallFloatingActionButton(onClick = { showLayerMenu = true }) {
                     Icon(Icons.Outlined.Layers, contentDescription = "Map style")
@@ -462,9 +486,9 @@ fun MapScreen(
                     val pts = state.members.mapNotNull { it.location }.map { GeoPoint(it.latitude, it.longitude) }
                     if (pts.size >= 2) {
                         val box = BoundingBox.fromGeoPoints(pts)
-                        mapRef?.zoomToBoundingBox(box, true, 120)
+                        mapView.zoomToBoundingBox(box, true, 120)
                     } else if (pts.size == 1) {
-                        mapRef?.controller?.animateTo(pts.first(), 15.0, 450L)
+                        mapView.controller.animateTo(pts.first(), 15.0, 450L)
                     }
                 }
             ) {
@@ -529,6 +553,13 @@ fun MapScreen(
                             "Battery ${member.batteryPercent ?: "?"}% • ${GeoMath.formatRelativeTime(member.lastUpdatedMillis)}",
                             style = MaterialTheme.typography.labelSmall
                         )
+                        if (!member.locationIssueTitle.isNullOrBlank() || member.isDisconnected) {
+                            Text(
+                                member.locationIssueTitle ?: "Device disconnected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
                     Button(onClick = { onOpenMemberDetail(member.id) }) {
                         Text("Details")

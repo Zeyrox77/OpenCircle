@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BatteryChargingFull
 import androidx.compose.material.icons.outlined.CheckCircle
@@ -44,6 +46,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -189,6 +192,8 @@ fun SettingsScreen(
     var showConnectionSheet by remember { mutableStateOf(false) }
     var showReadinessDialog by remember { mutableStateOf(false) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    var showSignOutConfirm by remember { mutableStateOf(false) }
+    var showClearCacheConfirm by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
     var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
 
@@ -261,7 +266,7 @@ fun SettingsScreen(
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(onClick = onOpenLife360Login) { Text("Sign in with Life360") }
-                        OutlinedButton(onClick = { viewModel.signOut(context) }) { Text("Sign out") }
+                        OutlinedButton(onClick = { showSignOutConfirm = true }) { Text("Sign out") }
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = { showConnectionSheet = true }) { Text("Configure") }
@@ -299,11 +304,15 @@ fun SettingsScreen(
                             viewModel.setShareOwnLocation(context, false)
                         }
                     }
-                    Text("Upload interval: ${prefs.locationPublishIntervalSeconds}s", style = MaterialTheme.typography.bodySmall)
+                    var publishIntervalDraft by remember(prefs.locationPublishIntervalSeconds) {
+                        mutableFloatStateOf(prefs.locationPublishIntervalSeconds.toFloat())
+                    }
+                    Text("Upload interval: ${publishIntervalDraft.toInt()}s", style = MaterialTheme.typography.bodySmall)
                     Slider(
-                        value = prefs.locationPublishIntervalSeconds.toFloat(),
-                        onValueChange = { viewModel.setLocationPublishIntervalSeconds(it.toInt()) },
+                        value = publishIntervalDraft,
+                        onValueChange = { publishIntervalDraft = it },
                         onValueChangeFinished = {
+                            viewModel.setLocationPublishIntervalSeconds(publishIntervalDraft.toInt())
                             if (prefs.shareOwnLocation) {
                                 LocationSharingService.start(context)
                             }
@@ -453,25 +462,38 @@ fun SettingsScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Sync & Local Alert Rules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
-                    Text("Background sync interval: ${prefs.syncIntervalMinutes} min", style = MaterialTheme.typography.bodySmall)
+                    var syncIntervalDraft by remember(prefs.syncIntervalMinutes) {
+                        mutableFloatStateOf(prefs.syncIntervalMinutes.toFloat())
+                    }
+                    Text("Background sync interval: ${syncIntervalDraft.toInt()} min", style = MaterialTheme.typography.bodySmall)
                     Slider(
-                        value = prefs.syncIntervalMinutes.toFloat(),
-                        onValueChange = { viewModel.setSyncInterval(it.toInt()) },
-                        onValueChangeFinished = { CircleSyncWorker.schedule(context, prefs.syncIntervalMinutes) },
+                        value = syncIntervalDraft,
+                        onValueChange = { syncIntervalDraft = it },
+                        onValueChangeFinished = {
+                            val minutes = syncIntervalDraft.toInt()
+                            viewModel.setSyncInterval(minutes)
+                            CircleSyncWorker.schedule(context, minutes)
+                        },
                         valueRange = 15f..120f,
                         steps = 6
                     )
                     val a = prefs.alertSettings
+                    var lowBatteryDraft by remember(a.lowBatteryThresholdPercent) {
+                        mutableFloatStateOf(a.lowBatteryThresholdPercent.toFloat())
+                    }
                     ToggleRow("Local place arrival/departure alerts", a.placeAlertsEnabled) {
                         viewModel.updateAlerts(a.copy(placeAlertsEnabled = it))
                     }
-                    ToggleRow("Low battery alerts (${a.lowBatteryThresholdPercent}%)", a.lowBatteryEnabled) {
+                    ToggleRow("Low battery alerts (${lowBatteryDraft.toInt()}%)", a.lowBatteryEnabled) {
                         viewModel.updateAlerts(a.copy(lowBatteryEnabled = it))
                     }
                     if (a.lowBatteryEnabled) {
                         Slider(
-                            value = a.lowBatteryThresholdPercent.toFloat(),
-                            onValueChange = { viewModel.updateAlerts(a.copy(lowBatteryThresholdPercent = it.toInt())) },
+                            value = lowBatteryDraft,
+                            onValueChange = { lowBatteryDraft = it },
+                            onValueChangeFinished = {
+                                viewModel.updateAlerts(a.copy(lowBatteryThresholdPercent = lowBatteryDraft.toInt()))
+                            },
                             valueRange = 10f..35f
                         )
                     }
@@ -502,14 +524,14 @@ fun SettingsScreen(
                             )
                         }
                     }
-                    OutlinedButton(onClick = viewModel::clearLocalCache) {
+                    OutlinedButton(onClick = { showClearCacheConfirm = true }) {
                         Icon(Icons.Outlined.DeleteOutline, null)
                         Spacer(Modifier.width(6.dp))
                         Text("Clear Local Cache")
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "OpenCircle v0.1.2 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
+                        "OpenCircle v0.1.3 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -537,7 +559,7 @@ fun SettingsScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.2 Location Sync Report")
+                appendLine("OpenCircle v0.1.3 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -557,7 +579,27 @@ fun SettingsScreen(
             AlertDialog(
                 onDismissRequest = { showDiagnosticsDialog = false },
                 title = { Text("Location Upload Diagnostics") },
-                text = { Text(reportText.trim(), style = MaterialTheme.typography.bodySmall) },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(reportText.trim(), style = MaterialTheme.typography.bodySmall)
+                        if (diag.serverIssueType?.contains("permission", ignoreCase = true) == true) {
+                            Text(
+                                "Tip: Sign out of the official Life360 app while testing OpenCircle. Leaving it signed in with GPS off can make Life360 hide your pin.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else if (diag.confirmation == ServerConfirmation.MISMATCH_OR_STALE) {
+                            Text(
+                                "Tip: The upload reached the server, but Life360 still returned an older coordinate. Check the HTTP statuses above or sign out of the official app temporarily.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                },
                 dismissButton = {
                     TextButton(
                         onClick = {
@@ -572,6 +614,51 @@ fun SettingsScreen(
                 }
             )
         }
+    }
+
+    if (showSignOutConfirm) {
+        AlertDialog(
+            onDismissRequest = { showSignOutConfirm = false },
+            title = { Text("Sign out of OpenCircle?") },
+            text = {
+                Text(
+                    "This stops live location sharing, removes your stored session token from Android Keystore, and clears cached circle data on this device.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showSignOutConfirm = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showSignOutConfirm = false
+                    viewModel.signOut(context)
+                }) { Text("Sign out") }
+            }
+        )
+    }
+
+    if (showClearCacheConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearCacheConfirm = false },
+            title = { Text("Clear local cache?") },
+            text = {
+                Text(
+                    "This removes cached circles, members, places, alerts, and local location history stored on this device. Your login session stays intact.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearCacheConfirm = false }) { Text("Cancel") }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showClearCacheConfirm = false
+                    viewModel.clearLocalCache()
+                    Toast.makeText(context, "Local cache cleared", Toast.LENGTH_SHORT).show()
+                }) { Text("Clear Cache") }
+            }
+        )
     }
 
     if (showReadinessDialog) {
