@@ -40,7 +40,19 @@ data class MemberDto(
     val isAdmin: JsonPrimitive? = null,
     val features: MemberFeaturesDto? = null,
     val location: MemberLocationDto? = null,
+    val issues: MemberIssuesDto? = null,
     val communications: List<MemberCommunicationDto> = emptyList()
+)
+
+@Serializable
+data class MemberIssuesDto(
+    val disconnected: JsonPrimitive? = null,
+    val type: String? = null,
+    val status: String? = null,
+    val title: String? = null,
+    val action: String? = null,
+    val dialog: String? = null,
+    val troubleshooting: JsonPrimitive? = null
 )
 
 @Serializable
@@ -98,4 +110,16 @@ data class PlaceDto(
 data class LocationRequestResponseDto(
     val requestId: String? = null,
     val status: String? = null
+)
+
+@Serializable
+data class LocationPutResponseDto(
+    val places: List<LocationPutPlaceDto> = emptyList()
+)
+
+@Serializable
+data class LocationPutPlaceDto(
+    val id: String? = null,
+    val name: String? = null,
+    val circleId: String? = null
 )

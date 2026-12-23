@@ -49,7 +49,10 @@ data class MemberEntity(
     val sinceTimestampMillis: Long,
     val locationTimestampMillis: Long,
     val lastUpdatedMillis: Long,
-    val isSimulated: Boolean
+    val isSimulated: Boolean,
+    val locationIssueType: String? = null,
+    val locationIssueTitle: String? = null,
+    val isDisconnected: Boolean = false
 )
 
 @Entity(
@@ -145,7 +148,10 @@ fun MemberEntity.toDomain() = CircleMember(
         )
     } else null,
     lastUpdatedMillis = lastUpdatedMillis,
-    isSimulated = isSimulated
+    isSimulated = isSimulated,
+    locationIssueType = locationIssueType,
+    locationIssueTitle = locationIssueTitle,
+    isDisconnected = isDisconnected
 )
 
 fun CircleMember.toEntity() = MemberEntity(
@@ -172,7 +178,10 @@ fun CircleMember.toEntity() = MemberEntity(
     sinceTimestampMillis = location?.sinceTimestampMillis ?: 0L,
     locationTimestampMillis = location?.timestampMillis ?: lastUpdatedMillis,
     lastUpdatedMillis = lastUpdatedMillis,
-    isSimulated = isSimulated
+    isSimulated = isSimulated,
+    locationIssueType = locationIssueType,
+    locationIssueTitle = locationIssueTitle,
+    isDisconnected = isDisconnected
 )
 
 fun PlaceEntity.toDomain() = Place(

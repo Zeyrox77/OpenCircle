@@ -27,10 +27,14 @@ import org.opencircle.core.model.AppNotification
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
 import org.opencircle.core.model.LocationHistoryPoint
+import org.opencircle.core.model.LocationPublishReport
+import org.opencircle.core.model.LocationUploadDiagnostics
 import org.opencircle.core.model.LocationUploadStatus
 import org.opencircle.core.model.NotificationCategory
 import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.core.model.SyncStatus
+import org.opencircle.core.provider.CircleDataProvider
 import org.opencircle.core.result.AppError
 import org.opencircle.core.result.AppResult
 import org.opencircle.location.device.DeviceTelemetryProvider
@@ -107,6 +111,12 @@ class CircleSyncCoordinator @Inject constructor(
         }
 
         val provider = providerRouter.resolveActiveProvider()
+
+        if (!provider.isSimulated && preferencesRepository.getSignedInUserId().isNullOrBlank()) {
+            (provider.getAccount() as? AppResult.Success)?.data?.id
+                ?.takeIf { it.isNotBlank() }
+                ?.let { preferencesRepository.setSignedInUserId(it) }
+        }
 
         val circlesResult = provider.getCircles()
         val circles = when (circlesResult) {
@@ -262,46 +272,104 @@ class CircleSyncCoordinator @Inject constructor(
         )
     }
 
-    suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> {
-        return providerRouter.resolveActiveProvider().publishOwnLocation(telemetry)
+    private suspend fun resolveSignedInUserId(provider: CircleDataProvider): String? {
+        if (provider.isSimulated) return "demo-user-alex"
+        preferencesRepository.getSignedInUserId()?.let { return it }
+        val accountId = (provider.getAccount() as? AppResult.Success)?.data?.id?.takeIf { it.isNotBlank() }
+        if (accountId != null) {
+            preferencesRepository.setSignedInUserId(accountId)
+        }
+        return accountId
+    }
+
+    suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport> {
+        val provider = providerRouter.resolveActiveProvider()
+        val userId = resolveSignedInUserId(provider)
+        val circleIds = circleDao.getAll().map { it.id }
+        return provider.publishOwnLocation(telemetry.copy(userId = userId, circleIds = circleIds))
     }
 
     suspend fun publishAndRefresh(telemetry: DeviceTelemetry): LocationUploadStatus = publishMutex.withLock {
         _locationUploadStatus.value = LocationUploadStatus.Uploading
         val now = System.currentTimeMillis()
         val provider = providerRouter.resolveActiveProvider()
-        return@withLock when (val res = provider.publishOwnLocation(telemetry)) {
+        val userId = resolveSignedInUserId(provider)
+        val circleIds = circleDao.getAll().map { it.id }
+        val enriched = telemetry.copy(userId = userId, circleIds = circleIds)
+        return@withLock when (val res = provider.publishOwnLocation(enriched)) {
             is AppResult.Success -> {
+                val report = res.data
                 publishPolicy.recordPublished(
                     LocationCandidate(
-                        provider = telemetry.provider,
-                        latitude = telemetry.latitude,
-                        longitude = telemetry.longitude,
-                        accuracyMeters = telemetry.accuracyMeters,
-                        altitudeMeters = telemetry.altitudeMeters,
-                        speedMetersPerSecond = telemetry.speedMetersPerSecond,
-                        bearingDegrees = telemetry.bearingDegrees,
-                        timeMillis = telemetry.timestampMillis,
+                        provider = enriched.provider,
+                        latitude = enriched.latitude,
+                        longitude = enriched.longitude,
+                        accuracyMeters = enriched.accuracyMeters,
+                        altitudeMeters = enriched.altitudeMeters,
+                        speedMetersPerSecond = enriched.speedMetersPerSecond,
+                        bearingDegrees = enriched.bearingDegrees,
+                        timeMillis = enriched.timestampMillis,
                         elapsedRealtimeNanos = 0L,
-                        isMock = telemetry.isMock,
+                        isMock = enriched.isMock,
                         isFreshActive = true
                     ),
                     publishedAtMillis = now
                 )
-                val ok = LocationUploadStatus.Success(
-                    uploadedAtMillis = now,
-                    latitude = telemetry.latitude,
-                    longitude = telemetry.longitude,
-                    provider = telemetry.provider,
-                    isMock = telemetry.isMock,
-                    accuracyMeters = telemetry.accuracyMeters
-                )
-                _locationUploadStatus.value = ok
                 // Allow upstream location ingestion pipeline to commit before re-fetching
                 if (!provider.isSimulated) {
-                    delay(1_200L)
+                    delay(1_800L)
                 }
                 syncAll(postSystemNotifications = false)
+
+                val prefs = preferencesRepository.current()
+                val targetId = if (provider.isSimulated) "demo-m-alex" else userId
+                val selfEntity = if (!targetId.isNullOrBlank()) {
+                    val activeMatch = prefs.activeCircleId?.let { cid ->
+                        memberDao.getByCircle(cid).firstOrNull { it.id == targetId }
+                    }
+                    activeMatch ?: memberDao.getById(targetId)
+                } else null
+
+                val serverLat = selfEntity?.latitude
+                val serverLon = selfEntity?.longitude
+                val deltaMeters = if (serverLat != null && serverLon != null) {
+                    GeoMath.haversineDistanceMeters(enriched.latitude, enriched.longitude, serverLat, serverLon)
+                } else null
+
+                val confirmation = when {
+                    provider.isSimulated -> ServerConfirmation.CONFIRMED
+                    selfEntity != null && (selfEntity.isDisconnected || !selfEntity.locationIssueType.isNullOrBlank()) ->
+                        ServerConfirmation.MISMATCH_OR_STALE
+                    deltaMeters != null && deltaMeters <= 250.0 -> ServerConfirmation.CONFIRMED
+                    selfEntity != null -> ServerConfirmation.MISMATCH_OR_STALE
+                    else -> ServerConfirmation.UNKNOWN
+                }
+
+                val diagnostics = LocationUploadDiagnostics(
+                    deviceRegistrationSummary = report.deviceRegistrationSummary,
+                    v4StatusSummary = report.v4StatusSummary,
+                    gpi2StatusSummary = report.gpi2StatusSummary,
+                    serverLatitude = serverLat,
+                    serverLongitude = serverLon,
+                    serverTimestampMillis = selfEntity?.lastUpdatedMillis ?: 0L,
+                    serverDeltaMeters = deltaMeters,
+                    serverIssueType = selfEntity?.locationIssueType,
+                    serverIssueTitle = selfEntity?.locationIssueTitle,
+                    serverDisconnected = selfEntity?.isDisconnected ?: false,
+                    confirmation = confirmation
+                )
+
+                val ok = LocationUploadStatus.Success(
+                    uploadedAtMillis = now,
+                    latitude = enriched.latitude,
+                    longitude = enriched.longitude,
+                    provider = enriched.provider,
+                    isMock = enriched.isMock,
+                    accuracyMeters = enriched.accuracyMeters,
+                    confirmation = confirmation,
+                    diagnostics = diagnostics
+                )
+                _locationUploadStatus.value = ok
                 ok
             }
             is AppResult.Error -> {

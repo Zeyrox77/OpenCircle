@@ -27,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.opencircle.core.model.LocationUploadStatus
+import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.location.device.DeviceTelemetryProvider
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.storage.prefs.UserPreferencesRepository
@@ -213,7 +214,12 @@ class LocationSharingService : Service(), LocationListener {
         val text = when (status) {
             is LocationUploadStatus.Success -> {
                 val time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(status.uploadedAtMillis))
-                "Shared via ${formatProviderLabel(status.provider, status.isMock)} at $time"
+                val label = formatProviderLabel(status.provider, status.isMock)
+                if (status.confirmation == ServerConfirmation.MISMATCH_OR_STALE) {
+                    "Uploaded ($label) — server position unchanged"
+                } else {
+                    "Shared via $label at $time"
+                }
             }
             is LocationUploadStatus.Failed -> "Upload issue (${status.code})"
             LocationUploadStatus.Uploading -> "Uploading location..."

@@ -55,7 +55,10 @@ data class CircleMember(
     val deviceDescription: String? = null,
     val location: MemberLocation? = null,
     val lastUpdatedMillis: Long = 0L,
-    val isSimulated: Boolean = false
+    val isSimulated: Boolean = false,
+    val locationIssueType: String? = null,
+    val locationIssueTitle: String? = null,
+    val isDisconnected: Boolean = false
 ) {
     val displayName: String get() = "$firstName $lastName".trim()
     val initials: String
@@ -204,7 +207,40 @@ data class DeviceTelemetry(
     val timestampMillis: Long,
     val locationMode: String = "fore",
     val provider: String = "unknown",
-    val isMock: Boolean = false
+    val isMock: Boolean = false,
+    val userId: String? = null,
+    val circleIds: List<String> = emptyList(),
+    val deviceModel: String = "Android",
+    val osVersion: String = ""
+)
+
+@Serializable
+enum class ServerConfirmation {
+    CONFIRMED,
+    MISMATCH_OR_STALE,
+    UNKNOWN
+}
+
+data class LocationPublishReport(
+    val accepted: Boolean,
+    val v4StatusSummary: String = "",
+    val deviceRegistrationSummary: String = "",
+    val gpi2StatusSummary: String = "",
+    val matchedPlacesCount: Int? = null
+)
+
+data class LocationUploadDiagnostics(
+    val deviceRegistrationSummary: String = "",
+    val v4StatusSummary: String = "",
+    val gpi2StatusSummary: String = "",
+    val serverLatitude: Double? = null,
+    val serverLongitude: Double? = null,
+    val serverTimestampMillis: Long = 0L,
+    val serverDeltaMeters: Double? = null,
+    val serverIssueType: String? = null,
+    val serverIssueTitle: String? = null,
+    val serverDisconnected: Boolean = false,
+    val confirmation: ServerConfirmation = ServerConfirmation.UNKNOWN
 )
 
 sealed interface LocationUploadStatus {
@@ -217,7 +253,9 @@ sealed interface LocationUploadStatus {
         val longitude: Double,
         val provider: String = "unknown",
         val isMock: Boolean = false,
-        val accuracyMeters: Float = 0f
+        val accuracyMeters: Float = 0f,
+        val confirmation: ServerConfirmation = ServerConfirmation.UNKNOWN,
+        val diagnostics: LocationUploadDiagnostics? = null
     ) : LocationUploadStatus
     data class Failed(
         val code: String,

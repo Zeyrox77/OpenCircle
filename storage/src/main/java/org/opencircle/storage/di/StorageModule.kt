@@ -26,7 +26,7 @@ object StorageModule {
             OpenCircleDatabase::class.java,
             "opencircle.db"
         )
-            .addMigrations(OpenCircleDatabase.MIGRATION_1_2)
+            .addMigrations(OpenCircleDatabase.MIGRATION_1_2, OpenCircleDatabase.MIGRATION_2_3)
             .fallbackToDestructiveMigration()
             .build()
 

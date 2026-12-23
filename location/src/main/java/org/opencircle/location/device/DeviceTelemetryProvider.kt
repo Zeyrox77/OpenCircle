@@ -95,7 +95,9 @@ class DeviceTelemetryProvider @Inject constructor(
             timestampMillis = safeTimestamp,
             locationMode = locationMode,
             provider = candidate.provider,
-            isMock = candidate.isMock
+            isMock = candidate.isMock,
+            deviceModel = Build.MODEL.orEmpty().ifBlank { "Android" },
+            osVersion = Build.VERSION.RELEASE.orEmpty().ifBlank { "14" }
         )
     }
 

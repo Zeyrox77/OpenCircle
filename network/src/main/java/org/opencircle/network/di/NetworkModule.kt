@@ -15,6 +15,8 @@ import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 
 const val DEFAULT_LIFE360_BASE_URL = "https://api-cloudfront.life360.com/"
+const val DEFAULT_LIFE360_LOCATION_URL = "https://location.life360.com/v4/locations"
+const val DEFAULT_LIFE360_GPI2_INGEST_URL = "https://gpi2.life360.com/v1/ingest"
 
 /**
  * Adds transparent OpenCircle headers without spoofing the proprietary Life360 app
@@ -24,7 +26,7 @@ class OpenCircleHeadersInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
         val request = chain.request().newBuilder()
             .header("Accept", "application/json")
-            .header("User-Agent", "OpenCircle-Android/0.1.1 (+https://opencircle.org)")
+            .header("User-Agent", "OpenCircle-Android/0.1.2 (+https://opencircle.org)")
             .build()
         return chain.proceed(request)
     }

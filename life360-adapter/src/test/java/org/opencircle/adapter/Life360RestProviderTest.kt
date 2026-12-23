@@ -10,6 +10,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -39,7 +40,8 @@ class Life360RestProviderTest {
             apiService = api,
             tokenProvider = { "test-bearer-token" },
             deviceIdProvider = { "test-device-uuid" },
-            multiStepDelayMs = 0L
+            multiStepDelayMs = 0L,
+            enableDeviceRegistration = false
         )
     }
 
@@ -253,6 +255,7 @@ class Life360RestProviderTest {
             assertEquals("76", device["battery"]!!.jsonPrimitive.content)
             assertEquals("1", device["charge"]!!.jsonPrimitive.content)
             assertEquals("0", device["wifi_state"]!!.jsonPrimitive.content)
+            assertEquals("disabled", device["driveSDKStatus"]!!.jsonPrimitive.content)
             val geo = root["geolocation"]!!.jsonObject
             assertEquals(48.1351, geo["lat"]!!.jsonPrimitive.double, 0.0001)
             assertEquals(11.5820, geo["lon"]!!.jsonPrimitive.double, 0.0001)
@@ -342,5 +345,177 @@ class Life360RestProviderTest {
         val res = provider.publishOwnLocation(telemetry)
         assertTrue(res is AppResult.Error)
         assertTrue((res as AppResult.Error).error is AppError.ForbiddenUpstreamWaf)
+    }
+
+    @Test
+    fun publishOwnLocation_registersDeviceAndLpseOnceThenSendsV4AndGpi2() = runTest {
+        var registeredMarker: String? = null
+        val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+        val api = Retrofit.Builder()
+            .baseUrl(server.url("/"))
+            .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+            .build()
+            .create(Life360ApiService::class.java)
+        val regProvider = Life360RestProvider(
+            apiService = api,
+            tokenProvider = { "test-bearer-token" },
+            deviceIdProvider = { "dev-123" },
+            multiStepDelayMs = 0L,
+            locationUploadUrl = server.url("/v4/locations").toString(),
+            gpi2IngestUrl = server.url("/v1/ingest").toString(),
+            isDeviceRegistered = { marker -> registeredMarker == marker },
+            markDeviceRegistered = { marker -> registeredMarker = marker },
+            enableDeviceRegistration = true
+        )
+
+        // First call: devices + lpse + 3x PUT v4/locations + 1x POST gpi2
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        repeat(3) { server.enqueue(MockResponse().setResponseCode(200).setBody("""{"places":[]}""")) }
+        server.enqueue(MockResponse().setResponseCode(202).setBody("{}"))
+
+        val telemetry = DeviceTelemetry(
+            latitude = 48.1351, longitude = 11.5820, accuracyMeters = 7.5f,
+            altitudeMeters = 520.0, speedMetersPerSecond = 2.0f, bearingDegrees = 180f,
+            batteryPercent = 85, isCharging = true, isWifiConnected = true,
+            timestampMillis = 1700000000_000L, locationMode = "fore",
+            userId = "user-42", circleIds = listOf("circle-a", "circle-b"),
+            deviceModel = "Pixel 9", osVersion = "15"
+        )
+        val first = regProvider.publishOwnLocation(telemetry) as AppResult.Success
+        assertTrue(first.data.accepted)
+        assertEquals("devices:200, lpse:200", first.data.deviceRegistrationSummary)
+        assertEquals("HTTP 200 (0 places)", first.data.v4StatusSummary)
+        assertEquals("HTTP 202", first.data.gpi2StatusSummary)
+        assertEquals(0, first.data.matchedPlacesCount)
+        assertEquals("user-42:dev-123", registeredMarker)
+
+        assertEquals("/v3/users/devices", server.takeRequest().path)
+        assertEquals("/v3/users/lpse", server.takeRequest().path)
+        repeat(3) {
+            val put = server.takeRequest()
+            assertEquals("PUT", put.method)
+            assertEquals("/v4/locations", put.path)
+        }
+        val gpi = server.takeRequest()
+        assertEquals("POST", gpi.method)
+        assertEquals("/v1/ingest", gpi.path)
+        val gpiJson = Json.parseToJsonElement(gpi.body.readUtf8()).jsonObject
+        assertEquals("com.life360.device.gpi.v1", gpiJson["type"]!!.jsonPrimitive.content)
+        assertEquals("user-42", gpiJson["subject"]!!.jsonPrimitive.content)
+
+        // Second call: skips devices & lpse because marker is cached
+        repeat(2) { server.enqueue(MockResponse().setResponseCode(200).setBody("")) }
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}"))
+        val second = regProvider.publishOwnLocation(telemetry.copy(locationMode = "srt")) as AppResult.Success
+        assertEquals("cached (ok)", second.data.deviceRegistrationSummary)
+        assertEquals("/v4/locations", server.takeRequest().path)
+        assertEquals("/v4/locations", server.takeRequest().path)
+        assertEquals("/v1/ingest", server.takeRequest().path)
+    }
+
+    @Test
+    fun publishOwnLocation_fallsBackToFormEncodedDeviceRegistrationOn400() = runTest {
+        var marked = false
+        val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+        val api = Retrofit.Builder()
+            .baseUrl(server.url("/"))
+            .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+            .build()
+            .create(Life360ApiService::class.java)
+        val regProvider = Life360RestProvider(
+            apiService = api,
+            tokenProvider = { "test-bearer-token" },
+            deviceIdProvider = { "dev-form" },
+            multiStepDelayMs = 0L,
+            markDeviceRegistered = { marked = true },
+            enableDeviceRegistration = true
+        )
+
+        server.enqueue(MockResponse().setResponseCode(400).setBody("""{"error":"use form"}"""))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}")) // form fallback succeeds
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{}")) // lpse succeeds
+        repeat(2) { server.enqueue(MockResponse().setResponseCode(200).setBody("")) }
+
+        val telemetry = DeviceTelemetry(
+            latitude = 48.1, longitude = 11.5, accuracyMeters = 10f,
+            altitudeMeters = 0.0, speedMetersPerSecond = 0f, bearingDegrees = -1f,
+            batteryPercent = 50, isCharging = false, isWifiConnected = true,
+            timestampMillis = 1700000000_000L, locationMode = "srt"
+        )
+        val res = regProvider.publishOwnLocation(telemetry) as AppResult.Success
+        assertTrue(marked)
+        assertEquals("devices:200, lpse:200", res.data.deviceRegistrationSummary)
+        val req1 = server.takeRequest()
+        val req2 = server.takeRequest()
+        assertEquals("/v3/users/devices", req1.path)
+        assertEquals("/v3/users/devices", req2.path)
+        assertTrue(req2.getHeader("Content-Type")!!.contains("application/x-www-form-urlencoded"))
+        assertTrue(req2.body.readUtf8().contains("deviceUdid=dev-form"))
+    }
+
+    @Test
+    fun publishOwnLocation_keepsPrimarySuccessEvenIfGpi2Returns401() = runTest {
+        val json = Json { ignoreUnknownKeys = true; isLenient = true; coerceInputValues = true }
+        val api = Retrofit.Builder()
+            .baseUrl(server.url("/"))
+            .addConverterFactory(json.asConverterFactory("application/json".toMediaType()))
+            .build()
+            .create(Life360ApiService::class.java)
+        val gpiProvider = Life360RestProvider(
+            apiService = api,
+            tokenProvider = { "test-bearer-token" },
+            deviceIdProvider = { "dev-gpi" },
+            multiStepDelayMs = 0L,
+            locationUploadUrl = server.url("/v4/locations").toString(),
+            gpi2IngestUrl = server.url("/v1/ingest").toString(),
+            enableDeviceRegistration = false
+        )
+        repeat(2) { server.enqueue(MockResponse().setResponseCode(200).setBody("""{"places":[{"id":"p1","name":"Home"}]}""")) }
+        server.enqueue(MockResponse().setResponseCode(401).setBody(""))
+
+        val telemetry = DeviceTelemetry(
+            latitude = 48.1, longitude = 11.5, accuracyMeters = 10f,
+            altitudeMeters = 0.0, speedMetersPerSecond = 0f, bearingDegrees = -1f,
+            batteryPercent = 50, isCharging = false, isWifiConnected = true,
+            timestampMillis = 1700000000_000L, locationMode = "srt",
+            userId = "u1", circleIds = listOf("c1")
+        )
+        val res = gpiProvider.publishOwnLocation(telemetry) as AppResult.Success
+        assertTrue(res.data.accepted)
+        assertEquals(1, res.data.matchedPlacesCount)
+        assertEquals("HTTP 200 (1 places)", res.data.v4StatusSummary)
+        assertEquals("HTTP 401", res.data.gpi2StatusSummary)
+    }
+
+    @Test
+    fun getMembers_parsesLocationPermissionIssuesAndDisconnectedFlag() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "members": [{
+                    "id": "mem-issue",
+                    "firstName": "Alex",
+                    "lastName": "Test",
+                    "features": {"shareLocation": "1"},
+                    "issues": {
+                      "disconnected": "1",
+                      "type": "location_permission",
+                      "status": "off",
+                      "title": "Location Permissions Off"
+                    },
+                    "location": null
+                  }]
+                }
+                """.trimIndent()
+            )
+        )
+        val res = provider.getMembers("c1") as AppResult.Success
+        val m = res.data.single()
+        assertEquals("location_permission", m.locationIssueType)
+        assertEquals("Location Permissions Off", m.locationIssueTitle)
+        assertTrue(m.isDisconnected)
+        assertFalse(m.isSimulated)
     }
 }

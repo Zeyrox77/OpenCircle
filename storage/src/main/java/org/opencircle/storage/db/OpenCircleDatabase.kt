@@ -13,7 +13,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         LocationHistoryEntity::class,
         NotificationEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class OpenCircleDatabase : RoomDatabase() {
@@ -113,6 +113,14 @@ abstract class OpenCircleDatabase : RoomDatabase() {
                 db.execSQL("DROP TABLE `places`")
                 db.execSQL("ALTER TABLE `places_new` RENAME TO `places`")
                 db.execSQL("CREATE INDEX IF NOT EXISTS `index_places_circleId` ON `places` (`circleId`)")
+            }
+        }
+
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `members` ADD COLUMN `locationIssueType` TEXT")
+                db.execSQL("ALTER TABLE `members` ADD COLUMN `locationIssueTitle` TEXT")
+                db.execSQL("ALTER TABLE `members` ADD COLUMN `isDisconnected` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

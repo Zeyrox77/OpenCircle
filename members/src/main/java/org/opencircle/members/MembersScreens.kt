@@ -314,6 +314,13 @@ fun MemberListCard(
                     if (member.isSimulated) {
                         Text("DEMO", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
                     }
+                    if (!member.locationIssueTitle.isNullOrBlank() || member.isDisconnected) {
+                        Text(
+                            member.locationIssueTitle ?: "Disconnected",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
             }
         }
@@ -478,6 +485,39 @@ fun MemberDetailScreen(
                         Icon(Icons.Outlined.Share, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Share")
+                    }
+                }
+            }
+
+            if (!member.locationIssueTitle.isNullOrBlank() || member.isDisconnected) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                member.locationIssueTitle ?: "Device Disconnected",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            val detail = buildString {
+                                if (!member.locationIssueType.isNullOrBlank()) {
+                                    append("Server reported issue: ${member.locationIssueType}. ")
+                                }
+                                if (member.locationIssueType?.contains("permission", ignoreCase = true) == true) {
+                                    append("If the official Life360 app is still signed in with GPS disabled, it can report location permissions off and hide your pin.")
+                                } else {
+                                    append("Check that background location and network access are enabled.")
+                                }
+                            }
+                            Text(
+                                detail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
                     }
                 }
             }

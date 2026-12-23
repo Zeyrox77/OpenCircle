@@ -1,8 +1,11 @@
 package org.opencircle.settings
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -71,6 +74,7 @@ import org.opencircle.core.model.DashboardConfig
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.LocationUploadStatus
 import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.core.model.ThemeMode
 import org.opencircle.core.model.UserPreferences
 import org.opencircle.core.result.AppResult
@@ -184,6 +188,7 @@ fun SettingsScreen(
     val scope = rememberCoroutineScope()
     var showConnectionSheet by remember { mutableStateOf(false) }
     var showReadinessDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
     var testResult by remember { mutableStateOf<String?>(null) }
     var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
 
@@ -312,18 +317,43 @@ fun SettingsScreen(
                         is LocationUploadStatus.Success -> {
                             val tag = formatProviderTag(u.provider, u.isMock)
                             val acc = if (u.accuracyMeters > 0f) " ±${u.accuracyMeters.toInt()}m" else ""
-                            "Last sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • ${GeoMath.formatCoordinates(u.latitude, u.longitude)} ($tag$acc)"
+                            when (u.confirmation) {
+                                ServerConfirmation.CONFIRMED ->
+                                    "Confirmed ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • ${GeoMath.formatCoordinates(u.latitude, u.longitude)} ($tag$acc)"
+                                ServerConfirmation.MISMATCH_OR_STALE -> {
+                                    val diag = u.diagnostics
+                                    when {
+                                        !diag?.serverIssueTitle.isNullOrBlank() ->
+                                            "Server issue: ${diag?.serverIssueTitle} (tap Upload Diagnostics)"
+                                        diag?.serverDeltaMeters != null ->
+                                            "Sent ($tag), server still shows old location (${GeoMath.formatDistance(diag.serverDeltaMeters!!, prefs.distanceUnit)} away)"
+                                        else ->
+                                            "Sent ($tag), server did not return a location"
+                                    }
+                                }
+                                ServerConfirmation.UNKNOWN ->
+                                    "Last sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • ${GeoMath.formatCoordinates(u.latitude, u.longitude)} ($tag$acc)"
+                            }
                         }
                         is LocationUploadStatus.Failed -> "${u.code}: ${u.message}"
                     }
+                    val isWarning = uploadStatus is LocationUploadStatus.Failed ||
+                        (uploadStatus as? LocationUploadStatus.Success)?.confirmation == ServerConfirmation.MISMATCH_OR_STALE
                     Text(
                         statusLine,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (uploadStatus is LocationUploadStatus.Failed) MaterialTheme.colorScheme.error
+                        color = if (isWarning) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    OutlinedButton(onClick = viewModel::sendLocationNow) {
-                        Text("Send Location Now")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = viewModel::sendLocationNow) {
+                            Text("Send Location Now")
+                        }
+                        if ((uploadStatus as? LocationUploadStatus.Success)?.diagnostics != null) {
+                            OutlinedButton(onClick = { showDiagnosticsDialog = true }) {
+                                Text("Upload Diagnostics")
+                            }
+                        }
                     }
                     if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -479,7 +509,7 @@ fun SettingsScreen(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "OpenCircle v0.1.1 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
+                        "OpenCircle v0.1.2 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -500,6 +530,48 @@ fun SettingsScreen(
             onSaveCustomEndpoint = viewModel::saveCustomEndpoint,
             onClearTokens = viewModel::clearAllTokens
         )
+    }
+
+    if (showDiagnosticsDialog) {
+        val upload = uploadStatus as? LocationUploadStatus.Success
+        val diag = upload?.diagnostics
+        if (upload != null && diag != null) {
+            val reportText = buildString {
+                appendLine("OpenCircle v0.1.2 Location Sync Report")
+                appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
+                appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
+                appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
+                appendLine("POST GPI2 ingest: ${diag.gpi2StatusSummary.ifBlank { "n/a" }}")
+                val serverCoords = if (diag.serverLatitude != null && diag.serverLongitude != null) {
+                    GeoMath.formatCoordinates(diag.serverLatitude!!, diag.serverLongitude!!)
+                } else {
+                    "none"
+                }
+                appendLine("Server coords: $serverCoords")
+                diag.serverDeltaMeters?.let { appendLine("Server delta: ${GeoMath.formatDistance(it, prefs.distanceUnit)}") }
+                if (!diag.serverIssueType.isNullOrBlank() || !diag.serverIssueTitle.isNullOrBlank() || diag.serverDisconnected) {
+                    appendLine("Server issue: ${diag.serverIssueTitle ?: "n/a"} (type=${diag.serverIssueType ?: "n/a"}, disconnected=${diag.serverDisconnected})")
+                }
+                appendLine("Confirmation: ${diag.confirmation.name}")
+            }
+            AlertDialog(
+                onDismissRequest = { showDiagnosticsDialog = false },
+                title = { Text("Location Upload Diagnostics") },
+                text = { Text(reportText.trim(), style = MaterialTheme.typography.bodySmall) },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("OpenCircle Diagnostics", reportText))
+                            Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                        }
+                    ) { Text("Copy Report") }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showDiagnosticsDialog = false }) { Text("Close") }
+                }
+            )
+        }
     }
 
     if (showReadinessDialog) {

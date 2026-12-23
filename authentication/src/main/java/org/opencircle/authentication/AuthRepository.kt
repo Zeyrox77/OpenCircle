@@ -43,6 +43,8 @@ class AuthRepository @Inject constructor(
 
     suspend fun configureLife360Token(rawToken: String) {
         credentialStore.saveLife360Token(rawToken)
+        preferencesRepository.clearSignedInUserId()
+        preferencesRepository.clearRegisteredDeviceMarker()
         preferencesRepository.setProviderMode(ProviderMode.LIFE360_TOKEN)
     }
 
@@ -51,16 +53,22 @@ class AuthRepository @Inject constructor(
         if (optionalToken.isNotBlank()) {
             credentialStore.saveCustomToken(optionalToken)
         }
+        preferencesRepository.clearSignedInUserId()
+        preferencesRepository.clearRegisteredDeviceMarker()
         preferencesRepository.setProviderMode(ProviderMode.CUSTOM_ENDPOINT, normalized)
     }
 
     suspend fun clearAllCredentialsAndRevertToDemo() {
         credentialStore.clearAll()
+        preferencesRepository.clearSignedInUserId()
+        preferencesRepository.clearRegisteredDeviceMarker()
         preferencesRepository.setProviderMode(ProviderMode.DEMO)
     }
 
     suspend fun signOut() {
         credentialStore.clearAll()
+        preferencesRepository.clearSignedInUserId()
+        preferencesRepository.clearRegisteredDeviceMarker()
         preferencesRepository.setProviderMode(ProviderMode.DEMO)
         preferencesRepository.setPrivacyConsentAccepted(false)
     }

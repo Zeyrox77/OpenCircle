@@ -36,7 +36,7 @@ class OpenCircleApp : Application(), Configuration.Provider {
         super.onCreate()
         val osmConfig = OsmConfiguration.getInstance()
         osmConfig.load(this, getSharedPreferences("osmdroid", MODE_PRIVATE))
-        osmConfig.userAgentValue = "OpenCircle-Android/0.1.1 ($packageName)"
+        osmConfig.userAgentValue = "OpenCircle-Android/0.1.2 ($packageName)"
         osmConfig.osmdroidTileCache = cacheDir.resolve("osmdroid")
         NotificationChannels.ensureCreated(this)
 

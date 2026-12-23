@@ -75,16 +75,20 @@ Crucially, **Home Assistant deprecated and removed its core Life360 integration*
 8. **Compatibility:** Wired in `Life360ApiService` with `@FormUrlEncoded @Field("type")`.
 9. **Android client fit:** Yes, with honest error reporting.
 
-### E2. `PUT /v4/locations` (Own-Device Location Publishing)
-1. **What it does:** Uploads the signed-in user's own GPS coordinates, accuracy, altitude, speed, heading, battery %, charging state, and Wi-Fi state so other Circle members see this phone live.
-2. **How it works:** Community-documented (`preaverage/life360-private-api`) `PUT /v4/locations` with `Authorization: Bearer <token>`, `Content-Type: application/json`, persistent per-install random `X-Device-Id`, per-request `X-Request-Id`, and Base64-encoded JSON payload in header `X-Usercontext` (`flags` including `clientPlaceBreachAlert`/`clientLowBatteryAlert`, `device`, `geolocation` with monotonic timestamp and `accuracy >= 1.0`, `geolocation_meta.lmode`). Sends the multi-step `lmode` sequence (`fore` → `srt` → `push` for active moves, `srt` → `push` for heartbeats).
+### E2. Own-Device Location Publishing (`v3/users/devices`, `v3/users/lpse`, `location.life360.com/v4/locations`, `gpi2.life360.com/v1/ingest`)
+1. **What it does:** Registers OpenCircle's random per-install `deviceUdid` with the account and uploads the signed-in user's own GPS coordinates, accuracy, altitude, speed, heading, battery %, charging state, and Wi-Fi state so other Circle members see this phone live.
+2. **How it works (observed in Life360 Android `v26.48.0` non-secret schemas & live unauthenticated probes, 2026-12-23):**
+   - **Device Registration:** `POST https://api-cloudfront.life360.com/v3/users/devices` (JSON with form-encoded fallback) and `POST https://api-cloudfront.life360.com/v3/users/lpse` (both live, returning JSON `403 Empty Auth header` without a token, not Cloudflare-blocked).
+   - **Primary Location Upload:** `PUT https://location.life360.com/v4/locations` (dedicated location host; live probe validates `Authorization` and `X-UserContext` JSON schema) with `Content-Type: application/json`, persistent per-install random `X-Device-Id`, per-request `X-Request-Id`, `driveSDKStatus: "disabled"`, full `flags`, monotonic timestamp, `accuracy >= 1.0`, and the multi-step `lmode` sequence (`fore` → `srt` → `push` for active moves, `srt` → `push` for heartbeats). Returns `LocationPutResponse(places=...)`.
+   - **GPI2 Device-State Ingest (best-effort):** `POST https://gpi2.life360.com/v1/ingest` (live probe returns RFC 6750 `401 invalid_token`, not Cloudflare-blocked) carrying `GpiIngestEnvelope` (`com.life360.device.gpi.v1`) wrapping `DeviceStateEvent` (`com.life360.device.state.v2`, `stateType: "LIFE_360"`, `location`, `power`, `deviceWifi`, `allowList`).
+   - **Server Issue Feedback:** `GET /v3/circles/{circleId}/members` includes `issues` (`type`, `title`, `status`, `disconnected`), e.g. `location_permission` when the official app is signed in with GPS disabled.
 3. **Officially documented?** No.
 4. **Authorized?** Unofficial; requires the user's own authorized Bearer token and explicit runtime location consent.
 5. **Auth requirements:** Bearer token.
-6. **Available data:** Upload HTTP status (`2xx` = accepted). Note: OpenCircle verifies the response body is neither a Cloudflare HTML challenge page nor a JSON error object even on HTTP `200`.
-7. **Limitations:** Live unauthenticated probing (2026-12-23) confirmed `PUT /v4/locations` is active behind CloudFront/Cloudflare and validates `Authorization` and `X-Usercontext` JSON schema before returning `400`/`403`. Live upload acceptance still depends on account/session state and Cloudflare WAF.
-8. **Compatibility:** Implemented in `Life360RestProvider.publishOwnLocation(...)`, `LocationFixSelector`, `LocationPublishPolicy`, `LocationSharingService`, and verified with unit + `MockWebServer` tests.
-9. **Android client fit:** Yes, opt-in via Dashboard/Settings toggle with persistent foreground notification, Stop button, and live coordinates/provider status display (`GPS`, `GPS Mock`, `Fused`, `Network`).
+6. **Available data:** Upload HTTP status, matched `places` count, GPI2 response status, and round-trip server position confirmation (`CONFIRMED` / `MISMATCH_OR_STALE` / `UNKNOWN`).
+7. **Limitations:** Live upload acceptance still depends on account/session state, whether the official app is simultaneously reporting `location_permission` OFF, and Cloudflare WAF. OpenCircle never fakes official client secrets or spoofs `User-Agent`.
+8. **Compatibility:** Implemented in `Life360RestProvider`, `CircleSyncCoordinator`, `LocationFixSelector`, `LocationPublishPolicy`, `LocationSharingService`, and verified with unit + `MockWebServer` tests.
+9. **Android client fit:** Yes, opt-in via Dashboard/Settings toggle with persistent foreground notification, Stop button, live coordinate/provider readout, server issue badges, and copyable **Location Sync Diagnostics**.
 
 ### F. `POST /v3/oauth2/token` (Password Login)
 1. **What it does:** Legacy username/password OAuth token exchange.

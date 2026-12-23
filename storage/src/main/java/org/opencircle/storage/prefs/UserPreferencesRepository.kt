@@ -57,6 +57,8 @@ class UserPreferencesRepository @Inject constructor(
         val SHARE_OWN_LOCATION = booleanPreferencesKey("share_own_location")
         val LOCATION_PUBLISH_INTERVAL_SEC = intPreferencesKey("location_publish_interval_sec")
         val INSTALL_DEVICE_ID = stringPreferencesKey("install_device_id")
+        val SIGNED_IN_USER_ID = stringPreferencesKey("signed_in_user_id")
+        val REGISTERED_DEVICE_MARKER = stringPreferencesKey("registered_device_marker")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.userPreferencesDataStore.data.map { prefs ->
@@ -190,5 +192,27 @@ class UserPreferencesRepository @Inject constructor(
             }
         }
         return generated
+    }
+
+    suspend fun getSignedInUserId(): String? =
+        context.userPreferencesDataStore.data.first()[Keys.SIGNED_IN_USER_ID]?.takeIf { it.isNotBlank() }
+
+    suspend fun setSignedInUserId(userId: String) {
+        context.userPreferencesDataStore.edit { it[Keys.SIGNED_IN_USER_ID] = userId.trim() }
+    }
+
+    suspend fun clearSignedInUserId() {
+        context.userPreferencesDataStore.edit { it.remove(Keys.SIGNED_IN_USER_ID) }
+    }
+
+    suspend fun getRegisteredDeviceMarker(): String? =
+        context.userPreferencesDataStore.data.first()[Keys.REGISTERED_DEVICE_MARKER]?.takeIf { it.isNotBlank() }
+
+    suspend fun setRegisteredDeviceMarker(marker: String) {
+        context.userPreferencesDataStore.edit { it[Keys.REGISTERED_DEVICE_MARKER] = marker.trim() }
+    }
+
+    suspend fun clearRegisteredDeviceMarker() {
+        context.userPreferencesDataStore.edit { it.remove(Keys.REGISTERED_DEVICE_MARKER) }
     }
 }

@@ -4,6 +4,7 @@ import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
 import org.opencircle.core.model.LocationHistoryPoint
+import org.opencircle.core.model.LocationPublishReport
 import org.opencircle.core.model.MemberLocation
 import org.opencircle.core.model.Place
 import org.opencircle.core.model.ProviderMode
@@ -275,9 +276,16 @@ class DemoCircleDataProvider @Inject constructor(
     override suspend fun requestLocationUpdate(circleId: String, memberId: String): AppResult<Boolean> =
         AppResult.Success(true)
 
-    override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> {
+    override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport> {
         publishedSelf = telemetry
-        return AppResult.Success(true)
+        return AppResult.Success(
+            LocationPublishReport(
+                accepted = true,
+                v4StatusSummary = "Demo local",
+                deviceRegistrationSummary = "Demo local",
+                gpi2StatusSummary = "Demo local"
+            )
+        )
     }
 
     fun generateSeedHistory(member: CircleMember, nowMillis: Long = System.currentTimeMillis()): List<LocationHistoryPoint> {

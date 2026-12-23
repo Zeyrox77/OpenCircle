@@ -4,6 +4,7 @@ import org.opencircle.authentication.AuthRepository
 import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
+import org.opencircle.core.model.LocationPublishReport
 import org.opencircle.core.model.Place
 import org.opencircle.core.model.ProviderMode
 import org.opencircle.core.model.UserAccount
@@ -11,6 +12,8 @@ import org.opencircle.core.provider.CircleDataProvider
 import org.opencircle.core.result.AppError
 import org.opencircle.core.result.AppResult
 import org.opencircle.network.api.Life360ApiService
+import org.opencircle.network.di.DEFAULT_LIFE360_GPI2_INGEST_URL
+import org.opencircle.network.di.DEFAULT_LIFE360_LOCATION_URL
 import org.opencircle.network.di.Life360ServiceFactory
 import org.opencircle.storage.prefs.UserPreferencesRepository
 import javax.inject.Inject
@@ -44,7 +47,12 @@ class ProviderRouter @Inject constructor(
                 tokenProvider = { authRepository.getActiveTokenForMode(ProviderMode.LIFE360_TOKEN) },
                 providerMode = ProviderMode.LIFE360_TOKEN,
                 requireToken = true,
-                deviceIdProvider = { preferencesRepository.getOrCreateDeviceId() }
+                deviceIdProvider = { preferencesRepository.getOrCreateDeviceId() },
+                locationUploadUrl = DEFAULT_LIFE360_LOCATION_URL,
+                gpi2IngestUrl = DEFAULT_LIFE360_GPI2_INGEST_URL,
+                isDeviceRegistered = { marker -> preferencesRepository.getRegisteredDeviceMarker() == marker },
+                markDeviceRegistered = { marker -> preferencesRepository.setRegisteredDeviceMarker(marker) },
+                enableDeviceRegistration = true
             )
             ProviderMode.CUSTOM_ENDPOINT -> {
                 val url = prefs.customBaseUrl.trim()
@@ -60,7 +68,10 @@ class ProviderRouter @Inject constructor(
                     tokenProvider = { authRepository.getActiveTokenForMode(ProviderMode.CUSTOM_ENDPOINT) },
                     providerMode = ProviderMode.CUSTOM_ENDPOINT,
                     requireToken = false,
-                    deviceIdProvider = { preferencesRepository.getOrCreateDeviceId() }
+                    deviceIdProvider = { preferencesRepository.getOrCreateDeviceId() },
+                    locationUploadUrl = "v4/locations",
+                    gpi2IngestUrl = null,
+                    enableDeviceRegistration = false
                 )
             }
         }
@@ -74,7 +85,7 @@ class ProviderRouter @Inject constructor(
         resolveActiveProvider().getPlaces(circleId)
     override suspend fun requestLocationUpdate(circleId: String, memberId: String): AppResult<Boolean> =
         resolveActiveProvider().requestLocationUpdate(circleId, memberId)
-    override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> =
+    override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport> =
         resolveActiveProvider().publishOwnLocation(telemetry)
 
     private class MisconfiguredProvider(private val reason: String) : CircleDataProvider {
@@ -85,6 +96,6 @@ class ProviderRouter @Inject constructor(
         override suspend fun getMembers(circleId: String): AppResult<List<CircleMember>> = AppResult.Error(AppError.InvalidConfiguration(reason))
         override suspend fun getPlaces(circleId: String): AppResult<List<Place>> = AppResult.Error(AppError.InvalidConfiguration(reason))
         override suspend fun requestLocationUpdate(circleId: String, memberId: String): AppResult<Boolean> = AppResult.Error(AppError.InvalidConfiguration(reason))
-        override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> = AppResult.Error(AppError.InvalidConfiguration(reason))
+        override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport> = AppResult.Error(AppError.InvalidConfiguration(reason))
     }
 }

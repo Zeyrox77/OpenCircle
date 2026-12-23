@@ -1,5 +1,6 @@
 package org.opencircle.network.api
 
+import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import org.opencircle.network.dto.CirclesResponseDto
 import org.opencircle.network.dto.LocationRequestResponseDto
@@ -7,7 +8,9 @@ import org.opencircle.network.dto.MembersResponseDto
 import org.opencircle.network.dto.PlacesResponseDto
 import org.opencircle.network.dto.UserMeDto
 import retrofit2.Response
+import retrofit2.http.Body
 import retrofit2.http.Field
+import retrofit2.http.FieldMap
 import retrofit2.http.FormUrlEncoded
 import retrofit2.http.GET
 import retrofit2.http.Header
@@ -15,6 +18,7 @@ import retrofit2.http.Headers
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
+import retrofit2.http.Url
 
 /**
  * Retrofit contract for the community-documented Life360 v3/v4 REST endpoints.
@@ -66,11 +70,46 @@ interface Life360ApiService {
     ): Response<LocationRequestResponseDto>
 
     @Headers("Content-Type: application/json")
-    @PUT("v4/locations")
-    suspend fun updateOwnLocation(
+    @PUT
+    suspend fun updateOwnLocationAtUrl(
+        @Url url: String,
         @Header("Authorization") authorization: String,
-        @Header("X-Usercontext") userContextBase64: String,
+        @Header("X-UserContext") userContextBase64: String,
         @Header("X-Device-Id") deviceId: String,
         @Header("X-Request-Id") requestId: String
+    ): Response<ResponseBody>
+
+    @POST("v3/users/devices")
+    suspend fun registerDeviceJson(
+        @Header("Authorization") authorization: String,
+        @Header("X-Device-Id") deviceId: String,
+        @Header("X-Request-Id") requestId: String,
+        @Body body: RequestBody
+    ): Response<ResponseBody>
+
+    @FormUrlEncoded
+    @POST("v3/users/devices")
+    suspend fun registerDeviceForm(
+        @Header("Authorization") authorization: String,
+        @Header("X-Device-Id") deviceId: String,
+        @Header("X-Request-Id") requestId: String,
+        @FieldMap fields: Map<String, String>
+    ): Response<ResponseBody>
+
+    @POST("v3/users/lpse")
+    suspend fun registerLpseJson(
+        @Header("Authorization") authorization: String,
+        @Header("X-Device-Id") deviceId: String,
+        @Header("X-Request-Id") requestId: String,
+        @Body body: RequestBody
+    ): Response<ResponseBody>
+
+    @POST
+    suspend fun postGpiIngest(
+        @Url url: String,
+        @Header("Authorization") authorization: String,
+        @Header("X-Device-Id") deviceId: String,
+        @Header("X-Request-Id") requestId: String,
+        @Body body: RequestBody
     ): Response<ResponseBody>
 }

@@ -11,15 +11,20 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody
 import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
+import org.opencircle.core.model.LocationPublishReport
 import org.opencircle.core.model.MemberLocation
 import org.opencircle.core.model.Place
 import org.opencircle.core.model.ProviderMode
@@ -33,15 +38,17 @@ import org.opencircle.network.dto.MemberDto
 import org.opencircle.network.dto.PlaceDto
 import retrofit2.Response
 import java.io.IOException
+import java.time.Instant
 import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Adapter translating community-documented Life360 v3/v4 REST JSON responses
+ * Adapter translating community-documented Life360 v3/v4/GPI2 REST JSON responses
  * into OpenCircle domain models. Tolerates Life360's stringified numbers/booleans,
  * normalizes avatar URLs to HTTPS, filters invalid battery/Null-Island coordinates,
- * and maps HTTP errors (including Cloudflare WAF 403) honestly.
+ * parses server-reported permission/connectivity issues, and maps HTTP errors
+ * (including Cloudflare WAF 403) honestly.
  */
 class Life360RestProvider(
     private val apiService: Life360ApiService,
@@ -49,7 +56,12 @@ class Life360RestProvider(
     override val providerMode: ProviderMode = ProviderMode.LIFE360_TOKEN,
     private val requireToken: Boolean = true,
     private val deviceIdProvider: suspend () -> String = { UUID.randomUUID().toString() },
-    private val multiStepDelayMs: Long = 200L
+    private val multiStepDelayMs: Long = 200L,
+    private val locationUploadUrl: String = "v4/locations",
+    private val gpi2IngestUrl: String? = null,
+    private val isDeviceRegistered: suspend (String) -> Boolean = { false },
+    private val markDeviceRegistered: suspend (String) -> Unit = {},
+    private val enableDeviceRegistration: Boolean = true
 ) : CircleDataProvider {
 
     override val isSimulated: Boolean = false
@@ -139,14 +151,19 @@ class Life360RestProvider(
             }
         }
 
-    override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<Boolean> =
+    override suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport> =
         withAuth { auth ->
             val deviceId = deviceIdProvider().ifBlank { UUID.randomUUID().toString() }
+            val regSummary = ensureDeviceRegistered(auth, deviceId, telemetry)
+
             val modes = when (telemetry.locationMode) {
                 "fore" -> listOf("fore", "srt", "push")
                 "srt" -> listOf("srt", "push")
                 else -> listOf(telemetry.locationMode)
             }
+
+            var lastV4Summary = ""
+            var lastPlacesCount: Int? = null
             for ((index, mode) in modes.withIndex()) {
                 if (index > 0 && multiStepDelayMs > 0L) {
                     delay(multiStepDelayMs)
@@ -156,12 +173,169 @@ class Life360RestProvider(
                 val payload = encodeUserContext(stepTelemetry)
                 val requestId = UUID.randomUUID().toString()
                 val res = executeLocationUpload {
-                    apiService.updateOwnLocation(auth, payload, deviceId, requestId)
+                    apiService.updateOwnLocationAtUrl(locationUploadUrl, auth, payload, deviceId, requestId)
                 }
-                if (res is AppResult.Error) return@withAuth res
+                when (res) {
+                    is AppResult.Error -> return@withAuth res
+                    is AppResult.Success -> {
+                        lastV4Summary = res.data.summary
+                        if (res.data.placesCount != null) {
+                            lastPlacesCount = res.data.placesCount
+                        }
+                    }
+                }
             }
-            AppResult.Success(true)
+
+            val gpi2Summary = publishGpi2BestEffort(auth, deviceId, telemetry)
+
+            AppResult.Success(
+                LocationPublishReport(
+                    accepted = true,
+                    v4StatusSummary = lastV4Summary,
+                    deviceRegistrationSummary = regSummary,
+                    gpi2StatusSummary = gpi2Summary,
+                    matchedPlacesCount = lastPlacesCount
+                )
+            )
         }
+
+    private suspend fun ensureDeviceRegistered(
+        auth: String,
+        deviceId: String,
+        telemetry: DeviceTelemetry
+    ): String {
+        if (!enableDeviceRegistration) return "skipped"
+        val marker = "${telemetry.userId.orEmpty()}:$deviceId"
+        if (runCatching { isDeviceRegistered(marker) }.getOrDefault(false)) {
+            return "cached (ok)"
+        }
+
+        val safeModel = telemetry.deviceModel.ifBlank { "Android" }.take(64)
+        val safeOs = telemetry.osVersion.ifBlank { "14" }.take(32)
+        val deviceFields = linkedMapOf(
+            "appId" to "safetymap",
+            "appVersion" to APP_VERSION,
+            "deviceUdid" to deviceId,
+            "deviceName" to safeModel,
+            "deviceType" to "android",
+            "deviceModel" to safeModel,
+            "deviceVersion" to safeOs,
+            "deviceToken" to "",
+            "deviceExtras" to "",
+            "carrier" to "",
+            "adUdid" to "",
+            "adLimit" to "1"
+        )
+        val deviceJson = buildJsonObject {
+            deviceFields.forEach { (k, v) -> put(k, v) }
+        }.toString()
+
+        var devicesOk = false
+        val devicesStatus = try {
+            val jsonResp = apiService.registerDeviceJson(
+                authorization = auth,
+                deviceId = deviceId,
+                requestId = UUID.randomUUID().toString(),
+                body = deviceJson.toRequestBody(JSON_MEDIA_TYPE)
+            )
+            jsonResp.body()?.use { it.string() }
+            if (jsonResp.isSuccessful) {
+                devicesOk = true
+                "devices:${jsonResp.code()}"
+            } else if (jsonResp.code() == 400 || jsonResp.code() == 415) {
+                jsonResp.errorBody()?.close()
+                val formResp = apiService.registerDeviceForm(
+                    authorization = auth,
+                    deviceId = deviceId,
+                    requestId = UUID.randomUUID().toString(),
+                    fields = deviceFields
+                )
+                formResp.body()?.close()
+                formResp.errorBody()?.close()
+                devicesOk = formResp.isSuccessful
+                "devices:${formResp.code()}"
+            } else {
+                formClose(jsonResp)
+                "devices:${jsonResp.code()}"
+            }
+        } catch (_: IOException) {
+            "devices:network"
+        } catch (_: Exception) {
+            "devices:error"
+        }
+
+        val lpseJson = buildJsonObject {
+            put("appId", "safetymap_lpse")
+            put("appVersion", APP_VERSION)
+            put("deviceUdid", deviceId)
+            put("deviceName", safeModel)
+            put("deviceType", "android")
+            put("deviceModel", safeModel)
+            put("deviceVersion", safeOs)
+            put("deviceToken", "")
+            put("adUdid", "")
+            put("adLimit", "1")
+        }.toString()
+
+        var lpseOk = false
+        val lpseStatus = try {
+            val resp = apiService.registerLpseJson(
+                authorization = auth,
+                deviceId = deviceId,
+                requestId = UUID.randomUUID().toString(),
+                body = lpseJson.toRequestBody(JSON_MEDIA_TYPE)
+            )
+            resp.body()?.close()
+            resp.errorBody()?.close()
+            lpseOk = resp.isSuccessful
+            "lpse:${resp.code()}"
+        } catch (_: IOException) {
+            "lpse:network"
+        } catch (_: Exception) {
+            "lpse:error"
+        }
+
+        if (devicesOk || lpseOk) {
+            runCatching { markDeviceRegistered(marker) }
+        }
+        return "$devicesStatus, $lpseStatus"
+    }
+
+    private fun formClose(resp: Response<ResponseBody>) {
+        resp.body()?.close()
+        resp.errorBody()?.close()
+    }
+
+    private suspend fun publishGpi2BestEffort(
+        auth: String,
+        deviceId: String,
+        telemetry: DeviceTelemetry
+    ): String {
+        val url = gpi2IngestUrl ?: return "skipped"
+        if (telemetry.userId.isNullOrBlank()) return "skipped (no userId)"
+        return try {
+            val nowIso = Instant.ofEpochMilli(telemetry.timestampMillis.takeIf { it > 0L } ?: System.currentTimeMillis()).toString()
+            val payload = buildGpi2IngestPayload(telemetry, deviceId, nowIso)
+            val resp = apiService.postGpiIngest(
+                url = url,
+                authorization = auth,
+                deviceId = deviceId,
+                requestId = UUID.randomUUID().toString(),
+                body = payload.toRequestBody(JSON_MEDIA_TYPE)
+            )
+            if (resp.isSuccessful) {
+                val body = runCatching { resp.body()?.use { it.string() }.orEmpty().trim() }.getOrDefault("")
+                if (body.startsWith("<")) "HTTP ${resp.code()} (HTML)" else "HTTP ${resp.code()}"
+            } else {
+                val snippet = sanitizeErrorSnippet(runCatching { resp.errorBody()?.use { it.string() }.orEmpty() }.getOrDefault(""))
+                if (snippet.isNotEmpty()) "HTTP ${resp.code()}: $snippet" else "HTTP ${resp.code()}"
+            }
+        } catch (_: IOException) {
+            "network error"
+        } catch (_: Exception) {
+            "error"
+        }
+    }
 
     private fun nextMonotonicTimestampMillis(candidateMillis: Long): Long {
         while (true) {
@@ -205,7 +379,9 @@ class Life360RestProvider(
         }
     }
 
-    private suspend fun executeLocationUpload(call: suspend () -> Response<ResponseBody>): AppResult<Boolean> {
+    private data class LocationUploadOutcome(val summary: String, val placesCount: Int?)
+
+    private suspend fun executeLocationUpload(call: suspend () -> Response<ResponseBody>): AppResult<LocationUploadOutcome> {
         return try {
             val response = call()
             if (response.isSuccessful) {
@@ -225,8 +401,15 @@ class Life360RestProvider(
                             AppError.ServerError(response.code(), "Life360 rejected location upload: $errMsg")
                         )
                     }
+                    val placesCount = extractPlacesCount(bodyText)
+                    val summary = if (placesCount != null) {
+                        "HTTP ${response.code()} ($placesCount places)"
+                    } else {
+                        "HTTP ${response.code()} (${sanitizeErrorSnippet(bodyText).ifEmpty { "ok" }})"
+                    }
+                    return AppResult.Success(LocationUploadOutcome(summary, placesCount))
                 }
-                AppResult.Success(true)
+                AppResult.Success(LocationUploadOutcome("HTTP ${response.code()} (empty)", null))
             } else {
                 val rawError = runCatching { response.errorBody()?.use { it.string() }.orEmpty() }.getOrDefault("")
                 val snippet = sanitizeErrorSnippet(rawError)
@@ -257,6 +440,14 @@ class Life360RestProvider(
             val candidate = obj["errorMessage"]?.jsonPrimitive?.contentOrNull
                 ?: obj["error"]?.jsonPrimitive?.contentOrNull
             candidate?.trim()?.takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    private fun extractPlacesCount(jsonBody: String): Int? {
+        return runCatching {
+            val obj = Json.parseToJsonElement(jsonBody).jsonObject
+            val places = obj["places"] ?: return null
+            places.jsonArray.size
         }.getOrNull()
     }
 
@@ -325,6 +516,10 @@ class Life360RestProvider(
         val palette = listOf("#0F766E", "#2563EB", "#7C3AED", "#D97706", "#DC2626", "#059669")
         val color = palette[kotlin.math.abs(mid.hashCode()) % palette.size]
 
+        val issueType = issues?.type?.takeIf { it.isNotBlank() }
+        val issueTitle = issues?.title?.takeIf { it.isNotBlank() } ?: issues?.status?.takeIf { it.isNotBlank() }
+        val disconnected = issues?.disconnected.asBoolean()
+
         return CircleMember(
             id = mid,
             circleId = circleId,
@@ -340,7 +535,10 @@ class Life360RestProvider(
             deviceDescription = null,
             location = memberLocation,
             lastUpdatedMillis = tsMillis,
-            isSimulated = false
+            isSimulated = false,
+            locationIssueType = issueType,
+            locationIssueTitle = issueTitle,
+            isDisconnected = disconnected
         )
     }
 
@@ -365,6 +563,9 @@ class Life360RestProvider(
     }
 
     companion object {
+        private const val APP_VERSION = "0.1.2"
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+
         internal fun normalizeAvatarUrl(raw: String?): String? {
             val trimmed = raw?.trim().orEmpty()
             if (trimmed.isEmpty() || trimmed.equals("null", ignoreCase = true)) return null
@@ -403,7 +604,8 @@ class Life360RestProvider(
                     put("wifi_state", if (telemetry.isWifiConnected) "1" else "0")
                     put("charge", if (telemetry.isCharging) "1" else "0")
                     put("battery", telemetry.batteryPercent.coerceIn(0, 100))
-                    put("build", "0.1.1")
+                    put("build", APP_VERSION)
+                    put("driveSDKStatus", "disabled")
                 }
                 putJsonObject("geolocation") {
                     put("timestamp", telemetry.timestampMillis / 1000.0)
@@ -424,6 +626,103 @@ class Life360RestProvider(
                 }
             }
             return Base64.getEncoder().encodeToString(obj.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        internal fun buildGpi2IngestPayload(
+            telemetry: DeviceTelemetry,
+            deviceId: String,
+            nowIso: String
+        ): String {
+            val safeModel = telemetry.deviceModel.ifBlank { "Android" }.replace("/", "_")
+            val source = "/Android/$APP_VERSION/$safeModel/$deviceId"
+            val userId = telemetry.userId.orEmpty()
+            val safeAccuracy = telemetry.accuracyMeters
+                .takeIf { it.isFinite() && it > 0f }
+                ?.coerceAtLeast(1f)
+                ?.toDouble()
+                ?: 10.0
+            val safeSpeed = telemetry.speedMetersPerSecond
+                .takeIf { it.isFinite() }
+                ?.coerceAtLeast(0f)
+                ?.toDouble()
+                ?: 0.0
+            val safeAltitude = telemetry.altitudeMeters.takeIf { it.isFinite() } ?: 0.0
+            val envelopeId = UUID.randomUUID().toString()
+            val eventId = UUID.randomUUID().toString()
+
+            val envelope = buildJsonObject {
+                put("specversion", "1.0")
+                put("id", envelopeId)
+                put("time", nowIso)
+                put("type", "com.life360.device.gpi.v1")
+                put("source", source)
+                put("subject", userId)
+                putJsonObject("data") {
+                    putJsonArray("events") {
+                        add(
+                            buildJsonObject {
+                                put("id", eventId)
+                                put("time", nowIso)
+                                put("source", source)
+                                put("subject", userId)
+                                put("type", "com.life360.device.state.v2")
+                                putJsonArray("allowList") {
+                                    telemetry.circleIds.distinct().forEach { cid ->
+                                        add(
+                                            buildJsonObject {
+                                                put("id", cid)
+                                                put("type", "CIRCLE")
+                                            }
+                                        )
+                                    }
+                                }
+                                put("deviceId", deviceId)
+                                put("deviceOwnerId", userId)
+                                putJsonObject("data") {
+                                    put("stateType", "LIFE_360")
+                                    put("cloudType", "com.life360.device.state.v2")
+                                    putJsonObject("state") {
+                                        putJsonObject("location") {
+                                            putJsonObject("coordinate") {
+                                                put("latitude", telemetry.latitude)
+                                                put("longitude", telemetry.longitude)
+                                            }
+                                            putJsonObject("accuracy") {
+                                                put("horizontal", safeAccuracy)
+                                                put("vertical", safeAccuracy.coerceAtLeast(5.0))
+                                            }
+                                            putJsonObject("altitude") {
+                                                put("value", safeAltitude)
+                                            }
+                                            putJsonObject("speed") {
+                                                put("value", safeSpeed)
+                                                put("accuracy", 1.0)
+                                            }
+                                            if (telemetry.bearingDegrees.isFinite() && telemetry.bearingDegrees >= 0f) {
+                                                putJsonObject("course") {
+                                                    put("value", telemetry.bearingDegrees.toDouble())
+                                                    put("accuracy", 10.0)
+                                                }
+                                            }
+                                            put("algorithm", "CLPv1")
+                                        }
+                                        putJsonObject("power") {
+                                            put("batteryLevel", telemetry.batteryPercent.coerceIn(0, 100))
+                                            put("charging", telemetry.isCharging)
+                                            put("algorithm", "CLPv1")
+                                        }
+                                        putJsonObject("deviceWifi") {
+                                            put("connected", telemetry.isWifiConnected)
+                                            put("ssid", "")
+                                        }
+                                    }
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+            return envelope.toString()
         }
 
         internal fun JsonPrimitive?.asDouble(): Double? =

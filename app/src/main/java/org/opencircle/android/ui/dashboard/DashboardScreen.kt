@@ -1,7 +1,11 @@
 package org.opencircle.android.ui.dashboard
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -84,6 +88,7 @@ import org.opencircle.core.model.DashboardConfig
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.LocationUploadStatus
 import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.ServerConfirmation
 import org.opencircle.core.model.SyncStatus
 import org.opencircle.location.sharing.BackgroundReadinessHelper
 import org.opencircle.location.sharing.LocationSharingService
@@ -208,6 +213,7 @@ fun DashboardScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     var showCircleMenu by remember { mutableStateOf(false) }
     var showReadinessDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
     var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
 
     DisposableEffect(lifecycleOwner) {
@@ -349,14 +355,33 @@ fun DashboardScreen(
                                     LocationUploadStatus.Uploading -> "Uploading position..."
                                     is LocationUploadStatus.Success -> {
                                         val tag = formatProviderTag(u.provider, u.isMock)
-                                        "Sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • ${GeoMath.formatCoordinates(u.latitude, u.longitude)} ($tag)"
+                                        val coords = GeoMath.formatCoordinates(u.latitude, u.longitude)
+                                        when (u.confirmation) {
+                                            ServerConfirmation.CONFIRMED ->
+                                                "Confirmed ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • $coords ($tag)"
+                                            ServerConfirmation.MISMATCH_OR_STALE -> {
+                                                val diag = u.diagnostics
+                                                when {
+                                                    !diag?.serverIssueTitle.isNullOrBlank() ->
+                                                        "Server issue: ${diag?.serverIssueTitle} • Tap Details"
+                                                    diag?.serverDeltaMeters != null ->
+                                                        "Sent ($tag), server still shows old location (${GeoMath.formatDistance(diag.serverDeltaMeters!!, state.distanceUnit)} away) • Tap Details"
+                                                    else ->
+                                                        "Sent ($tag), but server did not return a location • Tap Details"
+                                                }
+                                            }
+                                            ServerConfirmation.UNKNOWN ->
+                                                "Sent ${GeoMath.formatRelativeTime(u.uploadedAtMillis)} • $coords ($tag)"
+                                        }
                                     }
                                     is LocationUploadStatus.Failed -> "${u.code}: ${u.message}"
                                 }
+                                val isWarningStatus = state.locationUploadStatus is LocationUploadStatus.Failed ||
+                                    (state.locationUploadStatus as? LocationUploadStatus.Success)?.confirmation == ServerConfirmation.MISMATCH_OR_STALE
                                 Text(
                                     statusText,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (state.locationUploadStatus is LocationUploadStatus.Failed) MaterialTheme.colorScheme.error
+                                    color = if (isWarningStatus) MaterialTheme.colorScheme.error
                                     else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
@@ -370,6 +395,28 @@ fun DashboardScreen(
                                     else viewModel.setShareOwnLocation(context, false)
                                 }
                             )
+                        }
+                        val successWithDiag = state.locationUploadStatus as? LocationUploadStatus.Success
+                        if (successWithDiag?.diagnostics != null) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AssistChip(
+                                    onClick = { showDiagnosticsDialog = true },
+                                    label = { Text("Details") }
+                                )
+                                val deltaText = successWithDiag.diagnostics?.serverDeltaMeters?.let {
+                                    "Delta: ${GeoMath.formatDistance(it, state.distanceUnit)}"
+                                }
+                                if (deltaText != null) {
+                                    Text(
+                                        deltaText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
                         if (state.shareOwnLocation) {
                             if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
@@ -535,6 +582,65 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
+    }
+
+    if (showDiagnosticsDialog) {
+        val upload = state.locationUploadStatus as? LocationUploadStatus.Success
+        val diag = upload?.diagnostics
+        if (upload != null && diag != null) {
+            val reportText = buildString {
+                appendLine("OpenCircle v0.1.2 Location Sync Report")
+                appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
+                appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
+                appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
+                appendLine("POST GPI2 ingest: ${diag.gpi2StatusSummary.ifBlank { "n/a" }}")
+                val serverCoords = if (diag.serverLatitude != null && diag.serverLongitude != null) {
+                    GeoMath.formatCoordinates(diag.serverLatitude!!, diag.serverLongitude!!)
+                } else {
+                    "none"
+                }
+                appendLine("Server coords: $serverCoords")
+                diag.serverDeltaMeters?.let { appendLine("Server delta: ${GeoMath.formatDistance(it, state.distanceUnit)}") }
+                if (!diag.serverIssueType.isNullOrBlank() || !diag.serverIssueTitle.isNullOrBlank() || diag.serverDisconnected) {
+                    appendLine("Server issue: ${diag.serverIssueTitle ?: "n/a"} (type=${diag.serverIssueType ?: "n/a"}, disconnected=${diag.serverDisconnected})")
+                }
+                appendLine("Confirmation: ${diag.confirmation.name}")
+            }
+            AlertDialog(
+                onDismissRequest = { showDiagnosticsDialog = false },
+                title = { Text("Location Sync Diagnostics") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(reportText.trim(), style = MaterialTheme.typography.bodySmall)
+                        if (diag.serverIssueType?.contains("permission", ignoreCase = true) == true) {
+                            Text(
+                                "Tip: Sign out of the official Life360 app while testing OpenCircle. Leaving it signed in with GPS off can make Life360 hide your pin.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        } else if (diag.confirmation == ServerConfirmation.MISMATCH_OR_STALE) {
+                            Text(
+                                "Tip: The upload reached the server, but Life360 still returned an older coordinate. Check the HTTP statuses above or sign out of the official app temporarily.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("OpenCircle Diagnostics", reportText))
+                            Toast.makeText(context, "Diagnostics copied", Toast.LENGTH_SHORT).show()
+                        }
+                    ) { Text("Copy Report") }
+                },
+                confirmButton = {
+                    TextButton(onClick = { showDiagnosticsDialog = false }) { Text("Close") }
+                }
+            )
         }
     }
 
