@@ -4,6 +4,7 @@ import org.opencircle.authentication.AuthRepository
 import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
+import org.opencircle.core.model.LocationHistoryPoint
 import org.opencircle.core.model.LocationPublishReport
 import org.opencircle.core.model.Place
 import org.opencircle.core.model.ProviderMode
@@ -89,6 +90,12 @@ class ProviderRouter @Inject constructor(
         resolveActiveProvider().publishOwnLocation(telemetry)
     override suspend fun startSmartRealTime(circleId: String): AppResult<Boolean> =
         resolveActiveProvider().startSmartRealTime(circleId)
+    override suspend fun getMemberHistory(
+        circleId: String,
+        memberId: String,
+        sinceEpochSeconds: Long?
+    ): AppResult<List<LocationHistoryPoint>> =
+        resolveActiveProvider().getMemberHistory(circleId, memberId, sinceEpochSeconds)
 
     private class MisconfiguredProvider(private val reason: String) : CircleDataProvider {
         override val providerMode: ProviderMode = ProviderMode.CUSTOM_ENDPOINT

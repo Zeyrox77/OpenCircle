@@ -123,3 +123,30 @@ data class LocationPutPlaceDto(
     val name: String? = null,
     val circleId: String? = null
 )
+
+@Serializable
+data class MemberHistoryResponseDto(
+    val locations: List<MemberHistoryLocationDto> = emptyList()
+)
+
+@Serializable
+data class MemberHistoryLocationDto(
+    val latitude: JsonPrimitive? = null,
+    val longitude: JsonPrimitive? = null,
+    val accuracy: JsonPrimitive? = null,
+    val speed: JsonPrimitive? = null,
+    val battery: JsonPrimitive? = null,
+    val charge: JsonPrimitive? = null,
+    val wifiState: JsonPrimitive? = null,
+    val isDriving: JsonPrimitive? = null,
+    val inTransit: JsonPrimitive? = null,
+    val name: String? = null,
+    val address1: String? = null,
+    val address2: String? = null,
+    val shortAddress: String? = null,
+    val since: JsonPrimitive? = null,
+    val timestamp: JsonPrimitive? = null,
+    val startTimestamp: JsonPrimitive? = null,
+    val endTimestamp: JsonPrimitive? = null,
+    val tripId: String? = null
+)

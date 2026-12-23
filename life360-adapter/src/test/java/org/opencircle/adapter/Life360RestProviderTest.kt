@@ -414,7 +414,7 @@ class Life360RestProviderTest {
         )
         val ceSource = gpi.getHeader("ce-source").orEmpty()
         assertTrue("Expected ce-source starting with /ANDROID/15/, got: $ceSource", ceSource.startsWith("/ANDROID/15/"))
-        assertTrue("Expected ce-source ending with /0.1.4, got: $ceSource", ceSource.endsWith("/0.1.4"))
+        assertTrue("Expected ce-source ending with /0.1.5, got: $ceSource", ceSource.endsWith("/0.1.5"))
         assertEquals("application/json", gpi.getHeader("Content-Type"))
 
         val gpiJson = Json.parseToJsonElement(gpi.body.readUtf8()).jsonObject
@@ -629,5 +629,57 @@ class Life360RestProviderTest {
         val body = Json.parseToJsonElement(req.body.readUtf8()).jsonObject
         assertEquals("", body["ip_address"]!!.jsonPrimitive.content)
         assertFalse(body["requestTrace"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun getMemberHistory_parsesServerHistoryLocations() = runTest {
+        server.enqueue(
+            MockResponse().setBody(
+                """
+                {
+                  "locations": [
+                    {
+                      "latitude": "48.1351",
+                      "longitude": "11.5820",
+                      "accuracy": "9.0",
+                      "speed": "0",
+                      "battery": "82",
+                      "isDriving": "0",
+                      "name": "Home",
+                      "timestamp": "1700000000"
+                    },
+                    {
+                      "latitude": "0.0",
+                      "longitude": "0.0",
+                      "timestamp": "1700000060"
+                    },
+                    {
+                      "latitude": "48.1551",
+                      "longitude": "11.5820",
+                      "accuracy": "12",
+                      "speed": "13.5",
+                      "battery": "79",
+                      "isDriving": "1",
+                      "address1": "Main St 12",
+                      "endTimestamp": "1700000600"
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+        val res = provider.getMemberHistory("circle-1", "mem-1", 1699999000L)
+        assertTrue(res is AppResult.Success)
+        val list = (res as AppResult.Success).data
+        assertEquals(2, list.size) // Null Island skipped
+        assertEquals("Home", list[0].placeName)
+        assertEquals(1700000000_000L, list[0].timestampMillis)
+        assertEquals("Main St 12", list[1].placeName)
+        assertTrue(list[1].isDriving)
+        assertEquals(1700000600_000L, list[1].timestampMillis)
+
+        val req = server.takeRequest()
+        assertEquals("/v3/circles/circle-1/members/mem-1/history?time=1699999000", req.path)
+        assertEquals("Bearer test-bearer-token", req.getHeader("Authorization"))
     }
 }

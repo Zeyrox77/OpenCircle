@@ -3,6 +3,7 @@ package org.opencircle.core.provider
 import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
+import org.opencircle.core.model.LocationHistoryPoint
 import org.opencircle.core.model.LocationPublishReport
 import org.opencircle.core.model.Place
 import org.opencircle.core.model.ProviderMode
@@ -24,4 +25,9 @@ interface CircleDataProvider {
     suspend fun requestLocationUpdate(circleId: String, memberId: String): AppResult<Boolean>
     suspend fun publishOwnLocation(telemetry: DeviceTelemetry): AppResult<LocationPublishReport>
     suspend fun startSmartRealTime(circleId: String): AppResult<Boolean> = AppResult.Success(false)
+    suspend fun getMemberHistory(
+        circleId: String,
+        memberId: String,
+        sinceEpochSeconds: Long? = null
+    ): AppResult<List<LocationHistoryPoint>> = AppResult.Success(emptyList())
 }

@@ -503,6 +503,48 @@ class CircleSyncCoordinator @Inject constructor(
     suspend fun requestMemberLocationUpdate(circleId: String, memberId: String): AppResult<Boolean> =
         providerRouter.resolveActiveProvider().requestLocationUpdate(circleId, memberId)
 
+    /**
+     * Best-effort fetch of server-side member history, deduplicating against already stored
+     * local breadcrumbs. Silently returns 0 on errors or simulated demo mode so offline
+     * history always stays intact.
+     */
+    suspend fun syncMemberHistoryFromServer(
+        circleId: String,
+        memberId: String,
+        sinceMillis: Long
+    ): Int {
+        if (circleId.isBlank() || memberId.isBlank()) return 0
+        val provider = providerRouter.resolveActiveProvider()
+        if (provider.isSimulated) return 0
+        val sinceSec = (sinceMillis / 1000L).takeIf { it > 0L }
+        val fetched = when (val res = provider.getMemberHistory(circleId, memberId, sinceSec)) {
+            is AppResult.Success -> res.data
+            is AppResult.Error -> return 0
+        }
+        val validIncoming = fetched
+            .filter { TrailProcessor.isValidTrailPoint(it) }
+            .sortedBy { it.timestampMillis }
+        if (validIncoming.isEmpty()) return 0
+
+        val existingTimestamps = historyDao
+            .getForMemberAsc(memberId, (sinceMillis - 60_000L).coerceAtLeast(0L))
+            .map { it.timestampMillis }
+            .toMutableList()
+
+        val toInsert = ArrayList<LocationHistoryPoint>()
+        for (pt in validIncoming) {
+            val isDup = existingTimestamps.any { kotlin.math.abs(it - pt.timestampMillis) <= 5_000L }
+            if (!isDup) {
+                existingTimestamps.add(pt.timestampMillis)
+                toInsert.add(pt)
+            }
+        }
+        if (toInsert.isNotEmpty()) {
+            historyDao.insertAll(toInsert.map { it.toEntity() })
+        }
+        return toInsert.size
+    }
+
     private suspend fun recordHistoryIfChanged(member: CircleMember, nowMillis: Long) {
         val loc = member.location ?: return
         if (!LocationFixSelector.isValidCoordinates(loc.latitude, loc.longitude)) return
@@ -534,6 +576,8 @@ class CircleSyncCoordinator @Inject constructor(
         }
 
         if (shouldInsert) {
+            val label = loc.placeName?.takeIf { it.isNotBlank() }
+                ?: loc.addressLine?.takeIf { it.isNotBlank() }
             historyDao.insert(
                 LocationHistoryPoint(
                     memberId = member.id,
@@ -544,7 +588,7 @@ class CircleSyncCoordinator @Inject constructor(
                     speedMetersPerSecond = loc.speedMetersPerSecond,
                     batteryPercent = member.batteryPercent,
                     isDriving = loc.isDriving,
-                    placeName = loc.placeName,
+                    placeName = label,
                     timestampMillis = pointTs
                 ).toEntity()
             )

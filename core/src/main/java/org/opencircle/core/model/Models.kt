@@ -214,7 +214,53 @@ data class UserPreferences(
     val demoSimulationEnabled: Boolean = true,
     val privacyConsentAccepted: Boolean = false,
     val shareOwnLocation: Boolean = false,
-    val locationPublishIntervalSeconds: Int = 60
+    val locationPublishIntervalSeconds: Int = 60,
+    val permissionsPrompted: Boolean = false
+)
+
+sealed interface TimelineEvent {
+    val id: String
+    val startTimeMillis: Long
+    val endTimeMillis: Long
+    val durationMillis: Long get() = (endTimeMillis - startTimeMillis).coerceAtLeast(0L)
+
+    data class Stay(
+        override val id: String,
+        val latitude: Double,
+        val longitude: Double,
+        val placeName: String?,
+        val placeId: String?,
+        override val startTimeMillis: Long,
+        override val endTimeMillis: Long,
+        val pointCount: Int,
+        val isOngoing: Boolean = false
+    ) : TimelineEvent
+
+    data class Trip(
+        override val id: String,
+        val startLatitude: Double,
+        val startLongitude: Double,
+        val endLatitude: Double,
+        val endLongitude: Double,
+        val fromLabel: String?,
+        val toLabel: String?,
+        val isDriving: Boolean,
+        val distanceMeters: Double,
+        val averageSpeedKmh: Float,
+        val maxSpeedKmh: Float,
+        override val startTimeMillis: Long,
+        override val endTimeMillis: Long,
+        val pointCount: Int
+    ) : TimelineEvent
+}
+
+data class DayTimelineGroup(
+    val dayKey: String,
+    val dayLabel: String,
+    val totalDistanceMeters: Double,
+    val tripCount: Int,
+    val stayCount: Int,
+    val events: List<TimelineEvent>
 )
 
 data class DeviceTelemetry(

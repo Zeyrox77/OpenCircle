@@ -4,6 +4,7 @@ import okhttp3.RequestBody
 import okhttp3.ResponseBody
 import org.opencircle.network.dto.CirclesResponseDto
 import org.opencircle.network.dto.LocationRequestResponseDto
+import org.opencircle.network.dto.MemberHistoryResponseDto
 import org.opencircle.network.dto.MembersResponseDto
 import org.opencircle.network.dto.PlacesResponseDto
 import org.opencircle.network.dto.UserMeDto
@@ -18,6 +19,7 @@ import retrofit2.http.Headers
 import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
+import retrofit2.http.Query
 import retrofit2.http.Url
 
 /**
@@ -59,6 +61,14 @@ interface Life360ApiService {
         @Header("Authorization") authorization: String,
         @Path("circleId") circleId: String
     ): Response<PlacesResponseDto>
+
+    @GET("v3/circles/{circleId}/members/{memberId}/history")
+    suspend fun getMemberHistory(
+        @Header("Authorization") authorization: String,
+        @Path("circleId") circleId: String,
+        @Path("memberId") memberId: String,
+        @Query("time") timeEpochSeconds: Long? = null
+    ): Response<MemberHistoryResponseDto>
 
     @FormUrlEncoded
     @POST("v3/circles/{circleId}/members/{memberId}/request")

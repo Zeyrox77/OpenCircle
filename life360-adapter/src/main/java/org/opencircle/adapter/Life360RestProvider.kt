@@ -24,6 +24,7 @@ import okhttp3.ResponseBody
 import org.opencircle.core.model.Circle
 import org.opencircle.core.model.CircleMember
 import org.opencircle.core.model.DeviceTelemetry
+import org.opencircle.core.model.LocationHistoryPoint
 import org.opencircle.core.model.LocationPublishReport
 import org.opencircle.core.model.MemberLocation
 import org.opencircle.core.model.Place
@@ -35,6 +36,7 @@ import org.opencircle.core.result.AppResult
 import org.opencircle.network.api.Life360ApiService
 import org.opencircle.network.dto.CircleDto
 import org.opencircle.network.dto.MemberDto
+import org.opencircle.network.dto.MemberHistoryLocationDto
 import org.opencircle.network.dto.PlaceDto
 import retrofit2.Response
 import java.io.IOException
@@ -143,6 +145,19 @@ class Life360RestProvider(
         when (val res = executeCall { apiService.getCirclePlaces(auth, circleId) }) {
             is AppResult.Error -> res
             is AppResult.Success -> AppResult.Success(res.data.places.mapNotNull { it.toDomain(circleId) })
+        }
+    }
+
+    override suspend fun getMemberHistory(
+        circleId: String,
+        memberId: String,
+        sinceEpochSeconds: Long?
+    ): AppResult<List<LocationHistoryPoint>> = withAuth { auth ->
+        when (val res = executeCall { apiService.getMemberHistory(auth, circleId, memberId, sinceEpochSeconds) }) {
+            is AppResult.Error -> res
+            is AppResult.Success -> AppResult.Success(
+                res.data.locations.mapNotNull { it.toDomain(circleId, memberId) }
+            )
         }
     }
 
@@ -633,8 +648,39 @@ class Life360RestProvider(
         )
     }
 
+    private fun MemberHistoryLocationDto.toDomain(circleId: String, memberId: String): LocationHistoryPoint? {
+        val lat = latitude.asDouble() ?: return null
+        val lon = longitude.asDouble() ?: return null
+        if (!lat.isFinite() || !lon.isFinite()) return null
+        if (lat !in -90.0..90.0 || lon !in -180.0..180.0) return null
+        if (lat == 0.0 && lon == 0.0) return null
+        val acc = (accuracy.asFloat() ?: 0f).coerceAtLeast(0f)
+        if (acc.isFinite() && acc > 150f) return null
+        val tsMillis = timestamp.asEpochMillis()
+            ?: endTimestamp.asEpochMillis()
+            ?: startTimestamp.asEpochMillis()
+            ?: since.asEpochMillis()
+            ?: return null
+        val label = name?.takeIf { it.isNotBlank() }
+            ?: shortAddress?.takeIf { it.isNotBlank() }
+            ?: address1?.takeIf { it.isNotBlank() }
+        return LocationHistoryPoint(
+            id = 0L,
+            memberId = memberId,
+            circleId = circleId,
+            latitude = lat,
+            longitude = lon,
+            accuracyMeters = acc,
+            speedMetersPerSecond = (speed.asFloat() ?: 0f).coerceAtLeast(0f),
+            batteryPercent = battery.asInt()?.takeIf { it in 0..100 },
+            isDriving = isDriving.asBoolean(),
+            placeName = label,
+            timestampMillis = tsMillis
+        )
+    }
+
     companion object {
-        private const val APP_VERSION = "0.1.4"
+        private const val APP_VERSION = "0.1.5"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val JSON_EXACT_MEDIA_TYPE = "application/json".toMediaType()
         private val ISO_UTC_MILLIS: DateTimeFormatter =

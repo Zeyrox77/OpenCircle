@@ -62,6 +62,7 @@ class UserPreferencesRepository @Inject constructor(
         val INSTALL_DEVICE_ID = stringPreferencesKey("install_device_id")
         val SIGNED_IN_USER_ID = stringPreferencesKey("signed_in_user_id")
         val REGISTERED_DEVICE_MARKER = stringPreferencesKey("registered_device_marker")
+        val PERMISSIONS_PROMPTED = booleanPreferencesKey("permissions_prompted")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.userPreferencesDataStore.data.map { prefs ->
@@ -102,7 +103,8 @@ class UserPreferencesRepository @Inject constructor(
             demoSimulationEnabled = prefs[Keys.DEMO_SIMULATION] ?: true,
             privacyConsentAccepted = prefs[Keys.PRIVACY_CONSENT] ?: false,
             shareOwnLocation = prefs[Keys.SHARE_OWN_LOCATION] ?: false,
-            locationPublishIntervalSeconds = (prefs[Keys.LOCATION_PUBLISH_INTERVAL_SEC] ?: 60).coerceIn(30, 300)
+            locationPublishIntervalSeconds = (prefs[Keys.LOCATION_PUBLISH_INTERVAL_SEC] ?: 60).coerceIn(30, 300),
+            permissionsPrompted = prefs[Keys.PERMISSIONS_PROMPTED] ?: false
         )
     }
 
@@ -232,5 +234,9 @@ class UserPreferencesRepository @Inject constructor(
 
     suspend fun clearRegisteredDeviceMarker() {
         context.userPreferencesDataStore.edit { it.remove(Keys.REGISTERED_DEVICE_MARKER) }
+    }
+
+    suspend fun setPermissionsPrompted(prompted: Boolean) {
+        context.userPreferencesDataStore.edit { it[Keys.PERMISSIONS_PROMPTED] = prompted }
     }
 }

@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.os.Build
+import android.view.ViewTreeObserver
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -62,14 +63,17 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -80,6 +84,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -126,7 +131,8 @@ data class DashboardUiState(
     val foregroundSyncSeconds: Int = 15,
     val selfMemberId: String? = null,
     val lowBatteryCount: Int = 0,
-    val drivingCount: Int = 0
+    val drivingCount: Int = 0,
+    val permissionsPrompted: Boolean = true
 )
 
 @HiltViewModel
@@ -189,7 +195,8 @@ class DashboardViewModel @Inject constructor(
             lowBatteryCount = circleMembers.count {
                 (it.batteryPercent ?: 100) <= prefs.alertSettings.lowBatteryThresholdPercent && !it.isCharging
             },
-            drivingCount = circleMembers.count { it.location?.isDriving == true }
+            drivingCount = circleMembers.count { it.location?.isDriving == true },
+            permissionsPrompted = prefs.permissionsPrompted
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), DashboardUiState())
 
@@ -223,6 +230,10 @@ class DashboardViewModel @Inject constructor(
     fun sendLocationNow() {
         viewModelScope.launch { syncCoordinator.publishOwnLocationNow(locationMode = "fore") }
     }
+
+    fun markPermissionsPrompted() {
+        viewModelScope.launch { preferencesRepository.setPermissionsPrompted(true) }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -240,32 +251,63 @@ fun DashboardScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val view = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
     var showCircleMenu by remember { mutableStateOf(false) }
     var showReadinessDialog by remember { mutableStateOf(false) }
     var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    var enableSharingAfterPrompt by remember { mutableStateOf(false) }
     var readiness by remember { mutableStateOf(BackgroundReadinessHelper.check(context)) }
+    var refreshJob by remember { mutableStateOf<Job?>(null) }
 
-    DisposableEffect(lifecycleOwner) {
+    val triggerReadinessRefresh: () -> Unit = {
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
+            BackgroundReadinessHelper.refreshReadinessBurst(context) { updated ->
+                readiness = updated
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, view) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                readiness = BackgroundReadinessHelper.check(context)
+                triggerReadinessRefresh()
+            }
+        }
+        val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+            if (hasFocus) {
+                triggerReadinessRefresh()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (view.viewTreeObserver.isAlive) {
+                view.viewTreeObserver.removeOnWindowFocusChangeListener(focusListener)
+            }
+            refreshJob?.cancel()
+        }
+    }
+
+    val batterySettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        triggerReadinessRefresh()
     }
 
     val backgroundLocationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
-        readiness = BackgroundReadinessHelper.check(context)
+        triggerReadinessRefresh()
     }
 
     val activityRecognitionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) {
-        readiness = BackgroundReadinessHelper.check(context)
+        triggerReadinessRefresh()
         if (state.shareOwnLocation) {
             runCatching { LocationSharingService.start(context) }
         }
@@ -273,27 +315,36 @@ fun DashboardScreen(
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        val hasLocation = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        readiness = BackgroundReadinessHelper.check(context)
-        if (hasLocation) {
+    ) { _ ->
+        val current = BackgroundReadinessHelper.check(context)
+        readiness = current
+        triggerReadinessRefresh()
+        if (enableSharingAfterPrompt && current.hasForegroundLocation) {
             viewModel.setShareOwnLocation(context, true)
-            if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted) {
-                showReadinessDialog = true
+        }
+        enableSharingAfterPrompt = false
+        if (current.hasForegroundLocation &&
+            (!current.hasBackgroundLocation || !current.isBatteryUnrestricted || !current.hasActivityRecognition)
+        ) {
+            showReadinessDialog = true
+        }
+    }
+
+    LaunchedEffect(state.permissionsPrompted) {
+        if (!state.permissionsPrompted) {
+            viewModel.markPermissionsPrompted()
+            val current = BackgroundReadinessHelper.check(context)
+            readiness = current
+            if (!current.hasForegroundLocation || !current.hasActivityRecognition || !current.hasNotificationPermission) {
+                enableSharingAfterPrompt = false
+                permissionLauncher.launch(BackgroundReadinessHelper.primaryRuntimePermissions())
             }
         }
     }
 
     val requestSharingPermissions = {
-        val perms = buildList {
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-        permissionLauncher.launch(perms.toTypedArray())
+        enableSharingAfterPrompt = true
+        permissionLauncher.launch(BackgroundReadinessHelper.primaryRuntimePermissions())
     }
 
     PullToRefreshBox(
@@ -488,7 +539,11 @@ fun DashboardScreen(
                                     }
                                     if (!readiness.isBatteryUnrestricted) {
                                         AssistChip(
-                                            onClick = { BackgroundReadinessHelper.openBatteryOptimizationSettings(context) },
+                                            onClick = {
+                                                batterySettingsLauncher.launch(
+                                                    BackgroundReadinessHelper.createBatteryOptimizationIntent(context)
+                                                )
+                                            },
                                             label = { Text("Unrestricted battery") },
                                             leadingIcon = { Icon(Icons.Outlined.BatteryChargingFull, null, Modifier.size(16.dp)) }
                                         )
@@ -663,7 +718,7 @@ fun DashboardScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.4 Location Sync Report")
+                appendLine("OpenCircle v0.1.5 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -740,9 +795,23 @@ fun DashboardScreen(
                     } else {
                         Text("✓ Background location allowed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
                     }
+                    if (!readiness.hasActivityRecognition) {
+                        Button(
+                            onClick = { activityRecognitionLauncher.launch(Manifest.permission.ACTIVITY_RECOGNITION) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Allow Motion & Activity Sensor")
+                        }
+                    } else {
+                        Text("✓ Motion & Activity sensor allowed", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+                    }
                     if (!readiness.isBatteryUnrestricted) {
                         Button(
-                            onClick = { BackgroundReadinessHelper.openBatteryOptimizationSettings(context) },
+                            onClick = {
+                                batterySettingsLauncher.launch(
+                                    BackgroundReadinessHelper.createBatteryOptimizationIntent(context)
+                                )
+                            },
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Set Battery to Unrestricted")

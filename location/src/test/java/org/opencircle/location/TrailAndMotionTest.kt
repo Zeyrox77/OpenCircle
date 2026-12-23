@@ -5,10 +5,16 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.opencircle.core.model.LocationHistoryPoint
+import org.opencircle.core.model.MemberLocation
 import org.opencircle.core.model.MotionMode
+import org.opencircle.core.model.Place
+import org.opencircle.core.model.TimelineEvent
+import org.opencircle.location.analytics.TimelineBuilder
 import org.opencircle.location.analytics.TrailProcessor
 import org.opencircle.location.device.LocationCandidate
 import org.opencircle.location.sharing.AdaptiveTrackingStateMachine
+import java.time.Instant
+import java.time.ZoneOffset
 
 class TrailAndMotionTest {
     private val baseTs = 1_750_000_000_000L
@@ -178,5 +184,89 @@ class TrailAndMotionTest {
         assertEquals(MotionMode.MOVING, sm.onLocationFix(fix(48.1351, 11.5820, speed = 0f, isMock = true), baseTs + 300_000L, true))
         assertFalse(sm.evaluateIdleTransition(baseTs + 300_000L, false))
         assertEquals(MotionMode.MOVING, sm.currentMode())
+    }
+
+    @Test
+    fun timelineBuilder_buildsAlternatingStayTripStayWithPlaceNamesAndOngoingFlag() {
+        val zone = ZoneOffset.UTC
+        val now = Instant.parse("2026-12-23T14:00:00Z").toEpochMilli()
+        val home = Place(id = "p-home", circleId = "c1", name = "Home", latitude = 48.1351, longitude = 11.5820, radiusMeters = 120.0)
+        val office = Place(id = "p-office", circleId = "c1", name = "Office", latitude = 48.1551, longitude = 11.5820, radiusMeters = 120.0)
+
+        fun at(iso: String, id: Long, lat: Double, lon: Double, speed: Float = 0f, driving: Boolean = false, acc: Float = 8f) =
+            LocationHistoryPoint(
+                id = id,
+                memberId = "m1",
+                circleId = "c1",
+                latitude = lat,
+                longitude = lon,
+                accuracyMeters = acc,
+                speedMetersPerSecond = speed,
+                isDriving = driving,
+                timestampMillis = Instant.parse(iso).toEpochMilli()
+            )
+
+        val points = listOf(
+            // Overnight stay at Home spanning yesterday -> today (stays merged)
+            at("2026-12-22T22:00:00Z", 1, 48.1351, 11.5820),
+            at("2026-12-23T07:50:00Z", 2, 48.13515, 11.58205),
+            // Morning drive Home -> Office (~2.2 km)
+            at("2026-12-23T08:00:00Z", 3, 48.1400, 11.5820, speed = 11f, driving = true),
+            at("2026-12-23T08:04:00Z", 4, 48.1480, 11.5820, speed = 13f, driving = true),
+            // Spike outlier ignored by TrailProcessor
+            at("2026-12-23T08:05:00Z", 5, 48.2000, 11.7000, speed = 0f, acc = 400f),
+            // Ongoing stay at Office
+            at("2026-12-23T08:10:00Z", 6, 48.1551, 11.5820),
+            at("2026-12-23T13:45:00Z", 7, 48.15512, 11.58202)
+        )
+
+        val groups = TimelineBuilder.build(
+            rawPoints = points,
+            places = listOf(home, office),
+            liveLocation = null,
+            nowMillis = now,
+            zoneId = zone
+        )
+
+        assertEquals(1, groups.size)
+        assertEquals("Today", groups[0].dayLabel)
+        assertEquals(1, groups[0].tripCount)
+        assertEquals(2, groups[0].stayCount)
+
+        // Newest first inside the day: Office Stay (ongoing) -> Drive Trip -> Home Stay
+        val events = groups[0].events
+        assertEquals(3, events.size)
+
+        val officeStay = events[0] as TimelineEvent.Stay
+        assertEquals("Office", officeStay.placeName)
+        assertTrue(officeStay.isOngoing)
+
+        val trip = events[1] as TimelineEvent.Trip
+        assertTrue(trip.isDriving)
+        assertEquals("Home", trip.fromLabel)
+        assertEquals("Office", trip.toLabel)
+        assertTrue(trip.distanceMeters > 1_800.0)
+        assertTrue(trip.averageSpeedKmh > 0f)
+        assertTrue(trip.maxSpeedKmh >= trip.averageSpeedKmh)
+
+        val homeStay = events[2] as TimelineEvent.Stay
+        assertEquals("Home", homeStay.placeName)
+        assertFalse(homeStay.isOngoing)
+    }
+
+    @Test
+    fun timelineBuilder_groupsYesterdayAndOlderDaysNewestFirst() {
+        val zone = ZoneOffset.UTC
+        val now = Instant.parse("2026-12-23T14:00:00Z").toEpochMilli()
+        val points = listOf(
+            LocationHistoryPoint(1, "m1", "c1", 48.1351, 11.5820, 8f, 0f, placeName = "Cafe", timestampMillis = Instant.parse("2026-12-21T10:00:00Z").toEpochMilli()),
+            LocationHistoryPoint(2, "m1", "c1", 48.1351, 11.5820, 8f, 0f, placeName = "Cafe", timestampMillis = Instant.parse("2026-12-21T10:30:00Z").toEpochMilli()),
+            LocationHistoryPoint(3, "m1", "c1", 48.1451, 11.5820, 8f, 0f, placeName = "Park", timestampMillis = Instant.parse("2026-12-22T15:00:00Z").toEpochMilli()),
+            LocationHistoryPoint(4, "m1", "c1", 48.1451, 11.5820, 8f, 0f, placeName = "Park", timestampMillis = Instant.parse("2026-12-22T15:20:00Z").toEpochMilli())
+        )
+        val live = MemberLocation(latitude = 48.1551, longitude = 11.5820, accuracyMeters = 8f, placeName = "Home", timestampMillis = now - 60_000L)
+        val groups = TimelineBuilder.build(points, emptyList(), live, now, zone)
+        assertEquals(listOf("Today", "Yesterday", "Mon, Dec 21"), groups.map { it.dayLabel })
+        assertTrue((groups[0].events.single() as TimelineEvent.Stay).isOngoing)
     }
 }

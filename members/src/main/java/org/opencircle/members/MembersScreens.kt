@@ -6,9 +6,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.DirectionsWalk
@@ -53,10 +56,13 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -74,6 +81,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -81,22 +90,28 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import org.opencircle.core.geo.GeoMath
 import org.opencircle.core.geo.HistoryExporter
 import org.opencircle.core.model.CircleMember
+import org.opencircle.core.model.DayTimelineGroup
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.DrivingSummary
 import org.opencircle.core.model.LocationHistoryPoint
 import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.TimelineEvent
 import org.opencircle.core.model.TrailSegment
 import org.opencircle.core.result.AppResult
 import org.opencircle.location.analytics.LocationAnalyticsCalculator
+import org.opencircle.location.analytics.TimelineBuilder
 import org.opencircle.location.analytics.TrailProcessor
+import org.opencircle.location.device.ReverseGeocoderCache
 import org.opencircle.location.sync.CircleSyncCoordinator
 import org.opencircle.storage.db.CircleDao
 import org.opencircle.storage.db.LocationHistoryDao
 import org.opencircle.storage.db.MemberDao
+import org.opencircle.storage.db.PlaceDao
 import org.opencircle.storage.db.toDomain
 import org.opencircle.storage.prefs.UserPreferencesRepository
 import java.text.SimpleDateFormat
@@ -617,12 +632,21 @@ enum class HistoryRange(val label: String, val millis: Long) {
     ALL("All", Long.MAX_VALUE)
 }
 
+enum class HistoryViewMode(val label: String) {
+    TIMELINE("Timeline"),
+    RAW("Raw Points")
+}
+
 data class HistoryUiState(
     val members: List<CircleMember> = emptyList(),
     val selectedMember: CircleMember? = null,
     val range: HistoryRange = HistoryRange.D7,
+    val viewMode: HistoryViewMode = HistoryViewMode.TIMELINE,
+    val dayGroups: List<DayTimelineGroup> = emptyList(),
     val points: List<LocationHistoryPoint> = emptyList(),
     val segments: List<TrailSegment> = emptyList(),
+    val resolvedAddresses: Map<String, String> = emptyMap(),
+    val isRefreshingServer: Boolean = false,
     val summary: DrivingSummary? = null,
     val distanceUnit: DistanceUnit = DistanceUnit.METRIC
 )
@@ -632,11 +656,20 @@ data class HistoryUiState(
 class LocationHistoryViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     memberDao: MemberDao,
+    placeDao: PlaceDao,
     private val historyDao: LocationHistoryDao,
+    private val syncCoordinator: CircleSyncCoordinator,
+    private val reverseGeocoderCache: ReverseGeocoderCache,
     preferencesRepository: UserPreferencesRepository
 ) : ViewModel() {
     private val selectedMemberId = MutableStateFlow(savedStateHandle.get<String>("memberId").orEmpty())
     private val selectedRange = MutableStateFlow(HistoryRange.D7)
+    private val viewModeFlow = MutableStateFlow(HistoryViewMode.TIMELINE)
+    private val resolvedAddressesFlow = MutableStateFlow<Map<String, String>>(emptyMap())
+    private val isRefreshingServerFlow = MutableStateFlow(false)
+    private var serverRefreshJob: Job? = null
+    private var geocodeJob: Job? = null
+    private var lastServerSyncKey: String? = null
 
     private val pointsFlow = combine(selectedMemberId, selectedRange) { id, range ->
         val since = if (range == HistoryRange.ALL) 0L else (System.currentTimeMillis() - range.millis).coerceAtLeast(0L)
@@ -645,33 +678,149 @@ class LocationHistoryViewModel @Inject constructor(
         if (id.isBlank()) flowOf(emptyList()) else historyDao.observeForMember(id, since)
     }
 
-    val uiState: StateFlow<HistoryUiState> = combine(
-        memberDao.observeAll(),
+    private val controlsFlow = combine(
         selectedMemberId,
         selectedRange,
+        viewModeFlow,
+        resolvedAddressesFlow,
+        isRefreshingServerFlow
+    ) { selId, range, mode, addrs, refreshing ->
+        HistoryControls(selId, range, mode, addrs, refreshing)
+    }
+
+    private data class HistoryControls(
+        val selId: String,
+        val range: HistoryRange,
+        val mode: HistoryViewMode,
+        val resolvedAddresses: Map<String, String>,
+        val isRefreshingServer: Boolean
+    )
+
+    val uiState: StateFlow<HistoryUiState> = combine(
+        memberDao.observeAll(),
+        placeDao.observeAll(),
         pointsFlow,
-        preferencesRepository.preferencesFlow
-    ) { memberEntities, selId, range, ptEntities, prefs ->
+        preferencesRepository.preferencesFlow,
+        controlsFlow
+    ) { memberEntities, placeEntities, ptEntities, prefs, controls ->
         val rawMembers = memberEntities.map { it.toDomain() }
         val activeFirst = rawMembers.sortedByDescending { it.circleId == prefs.activeCircleId }
         val allMembers = activeFirst.distinctBy { it.id }
-        val chosen = allMembers.firstOrNull { it.id == selId } ?: allMembers.firstOrNull()
-        if (chosen != null && selId.isBlank()) selectedMemberId.value = chosen.id
+        val chosen = allMembers.firstOrNull { it.id == controls.selId } ?: allMembers.firstOrNull()
+        if (chosen != null && controls.selId.isBlank()) selectedMemberId.value = chosen.id
         val pts = ptEntities.map { it.toDomain() }
+        val memberPlaces = placeEntities
+            .filter { chosen == null || it.circleId == chosen.circleId }
+            .map { it.toDomain() }
         val segs = TrailProcessor.buildSegments(pts).sortedByDescending { it.endTimeMillis }
+        val dayGroups = TimelineBuilder.build(
+            rawPoints = pts,
+            places = memberPlaces,
+            liveLocation = chosen?.location
+        )
         HistoryUiState(
             members = allMembers,
             selectedMember = chosen,
-            range = range,
+            range = controls.range,
+            viewMode = controls.mode,
+            dayGroups = dayGroups,
             points = pts,
             segments = segs,
+            resolvedAddresses = controls.resolvedAddresses,
+            isRefreshingServer = controls.isRefreshingServer,
             summary = chosen?.let { LocationAnalyticsCalculator.summarize(it.id, pts) },
             distanceUnit = prefs.distanceUnit
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HistoryUiState())
 
-    fun selectMember(memberId: String) { selectedMemberId.value = memberId }
-    fun selectRange(range: HistoryRange) { selectedRange.value = range }
+    fun selectMember(memberId: String) {
+        selectedMemberId.value = memberId
+        lastServerSyncKey = null
+    }
+
+    fun selectRange(range: HistoryRange) {
+        selectedRange.value = range
+        lastServerSyncKey = null
+    }
+
+    fun selectViewMode(mode: HistoryViewMode) {
+        viewModeFlow.value = mode
+    }
+
+    fun ensureServerHistoryLoaded(member: CircleMember?, range: HistoryRange) {
+        if (member == null) return
+        val key = "${member.circleId}:${member.id}:${range.name}"
+        if (key == lastServerSyncKey) return
+        lastServerSyncKey = key
+        refreshServerHistory(member, range)
+    }
+
+    fun refreshServerHistory() {
+        refreshServerHistory(uiState.value.selectedMember, uiState.value.range)
+    }
+
+    private fun refreshServerHistory(member: CircleMember?, range: HistoryRange) {
+        if (member == null) return
+        val sinceMillis = if (range == HistoryRange.ALL) {
+            System.currentTimeMillis() - 30 * 86_400_000L
+        } else {
+            (System.currentTimeMillis() - range.millis).coerceAtLeast(0L)
+        }
+        serverRefreshJob?.cancel()
+        serverRefreshJob = viewModelScope.launch {
+            isRefreshingServerFlow.value = true
+            try {
+                syncCoordinator.syncMemberHistoryFromServer(member.circleId, member.id, sinceMillis)
+            } finally {
+                isRefreshingServerFlow.value = false
+            }
+        }
+    }
+
+    fun resolveMissingAddresses(dayGroups: List<DayTimelineGroup>) {
+        val currentMap = resolvedAddressesFlow.value
+        val needed = LinkedHashMap<String, Pair<Double, Double>>()
+        for (group in dayGroups) {
+            for (event in group.events) {
+                when (event) {
+                    is TimelineEvent.Stay -> {
+                        if (event.placeName.isNullOrBlank()) {
+                            val key = ReverseGeocoderCache.gridKey(event.latitude, event.longitude)
+                            if (key !in currentMap) needed[key] = event.latitude to event.longitude
+                        }
+                    }
+                    is TimelineEvent.Trip -> {
+                        if (event.fromLabel.isNullOrBlank()) {
+                            val key = ReverseGeocoderCache.gridKey(event.startLatitude, event.startLongitude)
+                            if (key !in currentMap) needed[key] = event.startLatitude to event.startLongitude
+                        }
+                        if (event.toLabel.isNullOrBlank()) {
+                            val key = ReverseGeocoderCache.gridKey(event.endLatitude, event.endLongitude)
+                            if (key !in currentMap) needed[key] = event.endLatitude to event.endLongitude
+                        }
+                    }
+                }
+                if (needed.size >= 25) break
+            }
+            if (needed.size >= 25) break
+        }
+        if (needed.isEmpty()) return
+
+        geocodeJob?.cancel()
+        geocodeJob = viewModelScope.launch(Dispatchers.IO) {
+            val updates = LinkedHashMap<String, String>()
+            for ((key, coords) in needed) {
+                val label = reverseGeocoderCache.resolve(coords.first, coords.second)
+                if (!label.isNullOrBlank()) {
+                    updates[key] = label
+                }
+            }
+            if (updates.isNotEmpty()) {
+                resolvedAddressesFlow.update { it + updates }
+            }
+        }
+    }
+
     fun clearSelectedMemberHistory() {
         val id = selectedMemberId.value.ifBlank { return }
         viewModelScope.launch { historyDao.deleteForMember(id) }
@@ -682,6 +831,7 @@ class LocationHistoryViewModel @Inject constructor(
 @Composable
 fun LocationHistoryScreen(
     onBack: () -> Unit,
+    onOpenMap: (String) -> Unit = {},
     viewModel: LocationHistoryViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -690,10 +840,20 @@ fun LocationHistoryScreen(
     val timeOnlyFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     var showClearConfirm by remember { mutableStateOf(false) }
 
+    LaunchedEffect(state.selectedMember?.id, state.selectedMember?.circleId, state.range) {
+        viewModel.ensureServerHistoryLoaded(state.selectedMember, state.range)
+    }
+
+    LaunchedEffect(state.dayGroups) {
+        if (state.dayGroups.isNotEmpty()) {
+            viewModel.resolveMissingAddresses(state.dayGroups)
+        }
+    }
+
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Local Location History") },
+                title = { Text("Location History") },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Outlined.ArrowBack, contentDescription = "Back")
@@ -725,177 +885,228 @@ fun LocationHistoryScreen(
             )
         }
     ) { innerPadding ->
-        LazyColumn(
+        PullToRefreshBox(
+            isRefreshing = state.isRefreshingServer,
+            onRefresh = viewModel::refreshServerHistory,
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(innerPadding)
         ) {
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(state.members, key = { it.id }) { m ->
-                        FilterChip(
-                            selected = m.id == state.selectedMember?.id,
-                            onClick = { viewModel.selectMember(m.id) },
-                            label = { Text(m.firstName) }
-                        )
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (state.isRefreshingServer) {
+                    item {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     }
                 }
-                Spacer(Modifier.height(6.dp))
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(HistoryRange.entries) { r ->
-                        FilterChip(
-                            selected = r == state.range,
-                            onClick = { viewModel.selectRange(r) },
-                            label = { Text(r.label) }
-                        )
-                    }
-                }
-            }
 
-            state.summary?.let { s ->
                 item {
-                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Column {
-                                Text("Distance", style = MaterialTheme.typography.labelSmall)
-                                Text(GeoMath.formatDistance(s.totalDistanceMeters, state.distanceUnit), fontWeight = FontWeight.Bold)
-                            }
-                            Column {
-                                Text("Max Speed", style = MaterialTheme.typography.labelSmall)
-                                Text(GeoMath.formatSpeed(s.maxSpeedKmh, state.distanceUnit), fontWeight = FontWeight.Bold)
-                            }
-                            Column {
-                                Text("Trips", style = MaterialTheme.typography.labelSmall)
-                                Text("${s.tripSegments}", fontWeight = FontWeight.Bold)
-                            }
-                            Column {
-                                Text("Points", style = MaterialTheme.typography.labelSmall)
-                                Text("${s.pointCount}", fontWeight = FontWeight.Bold)
-                            }
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(state.members, key = { it.id }) { m ->
+                            FilterChip(
+                                selected = m.id == state.selectedMember?.id,
+                                onClick = { viewModel.selectMember(m.id) },
+                                label = { Text(m.firstName) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(HistoryRange.entries) { r ->
+                            FilterChip(
+                                selected = r == state.range,
+                                onClick = { viewModel.selectRange(r) },
+                                label = { Text(r.label) }
+                            )
+                        }
+                        items(HistoryViewMode.entries) { mode ->
+                            FilterChip(
+                                selected = mode == state.viewMode,
+                                onClick = { viewModel.selectViewMode(mode) },
+                                label = { Text(mode.label) }
+                            )
                         }
                     }
                 }
-            }
 
-            if (state.segments.isNotEmpty()) {
-                item {
-                    Text(
-                        "Detected Trips (${state.segments.size})",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-                items(state.segments, key = { "${it.startTimeMillis}-${it.endTimeMillis}" }) { seg ->
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                if (seg.isDriving) Icons.Outlined.DirectionsCar else Icons.AutoMirrored.Outlined.DirectionsWalk,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    if (seg.isDriving) "Drive" else "Walk / Movement",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    "${dateFormat.format(Date(seg.startTimeMillis))} – ${timeOnlyFormat.format(Date(seg.endTimeMillis))} • ${GeoMath.formatDuration(seg.durationMillis)}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            Column(horizontalAlignment = Alignment.End) {
-                                Text(
-                                    GeoMath.formatDistance(seg.totalDistanceMeters, state.distanceUnit),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                if (seg.maxSpeedKmh >= 5f) {
-                                    Text(
-                                        "Max ${GeoMath.formatSpeed(seg.maxSpeedKmh, state.distanceUnit)}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                state.summary?.let { s ->
+                    val totalStops = state.dayGroups.sumOf { it.stayCount }
+                    val totalTrips = state.dayGroups.sumOf { it.tripCount }
+                    item {
+                        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column {
+                                    Text("Distance", style = MaterialTheme.typography.labelSmall)
+                                    Text(GeoMath.formatDistance(s.totalDistanceMeters, state.distanceUnit), fontWeight = FontWeight.Bold)
+                                }
+                                Column {
+                                    Text("Trips", style = MaterialTheme.typography.labelSmall)
+                                    Text("$totalTrips", fontWeight = FontWeight.Bold)
+                                }
+                                Column {
+                                    Text("Stops", style = MaterialTheme.typography.labelSmall)
+                                    Text("$totalStops", fontWeight = FontWeight.Bold)
+                                }
+                                Column {
+                                    Text("Max Speed", style = MaterialTheme.typography.labelSmall)
+                                    Text(GeoMath.formatSpeed(s.maxSpeedKmh, state.distanceUnit), fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
                     }
                 }
-                item {
-                    Text(
-                        "Breadcrumbs",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
-            }
 
-            if (state.points.isEmpty()) {
-                item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text("No recorded points yet", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                "Location breadcrumbs recorded on this device will appear here for the selected range.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                if (state.viewMode == HistoryViewMode.TIMELINE) {
+                    if (state.dayGroups.isEmpty()) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.History,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                    Text(
+                                        "No timeline events yet",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "Stays and trips appear automatically as locations sync from your circle or server history.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    OutlinedButton(onClick = viewModel::refreshServerHistory) {
+                                        Text("Refresh")
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        state.dayGroups.forEach { group ->
+                            item(key = "day_header_${group.dayKey}") {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 8.dp, bottom = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        group.dayLabel,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    val summaryParts = buildList {
+                                        add("${group.tripCount} ${if (group.tripCount == 1) "trip" else "trips"}")
+                                        if (group.totalDistanceMeters >= 50.0) {
+                                            add(GeoMath.formatDistance(group.totalDistanceMeters, state.distanceUnit))
+                                        }
+                                    }
+                                    Text(
+                                        summaryParts.joinToString(" • "),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+
+                            items(
+                                count = group.events.size,
+                                key = { idx -> "${group.dayKey}_${group.events[idx].id}" }
+                            ) { idx ->
+                                val event = group.events[idx]
+                                val isFirst = idx == 0
+                                val isLast = idx == group.events.lastIndex
+                                TimelineEventRow(
+                                    event = event,
+                                    isFirst = isFirst,
+                                    isLast = isLast,
+                                    resolvedAddresses = state.resolvedAddresses,
+                                    distanceUnit = state.distanceUnit,
+                                    timeFormat = timeOnlyFormat,
+                                    onOpenMap = {
+                                        state.selectedMember?.id?.let(onOpenMap)
+                                    }
+                                )
+                            }
                         }
                     }
-                }
-            }
-
-            items(state.points, key = { it.id }) { pt ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            if (pt.isDriving) Icons.Outlined.DirectionsCar else Icons.Outlined.Place,
-                            contentDescription = null,
-                            tint = if (pt.isDriving) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                pt.placeName ?: if (pt.isDriving) "Driving segment" else "Recorded position",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                GeoMath.formatCoordinates(pt.latitude, pt.longitude),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                } else {
+                    if (state.points.isEmpty()) {
+                        item {
+                            Card(
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(20.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text("No recorded points yet", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "Location breadcrumbs recorded on this device will appear here for the selected range.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
                         }
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(dateFormat.format(Date(pt.timestampMillis)), style = MaterialTheme.typography.labelSmall)
-                            if (pt.speedMetersPerSecond > 0.5f) {
-                                Text(
-                                    GeoMath.formatSpeed(GeoMath.metersPerSecondToKmh(pt.speedMetersPerSecond), state.distanceUnit),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary
+                    }
+
+                    items(state.points.take(150), key = { it.id }) { pt ->
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    if (pt.isDriving) Icons.Outlined.DirectionsCar else Icons.Outlined.Place,
+                                    contentDescription = null,
+                                    tint = if (pt.isDriving) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                Spacer(Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        pt.placeName ?: if (pt.isDriving) "Driving segment" else "Recorded position",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        GeoMath.formatCoordinates(pt.latitude, pt.longitude),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Column(horizontalAlignment = Alignment.End) {
+                                    Text(dateFormat.format(Date(pt.timestampMillis)), style = MaterialTheme.typography.labelSmall)
+                                    if (pt.speedMetersPerSecond > 0.5f) {
+                                        Text(
+                                            GeoMath.formatSpeed(GeoMath.metersPerSecondToKmh(pt.speedMetersPerSecond), state.distanceUnit),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -926,5 +1137,243 @@ fun LocationHistoryScreen(
                 }) { Text("Clear") }
             }
         )
+    }
+}
+
+@Composable
+private fun TimelineEventRow(
+    event: TimelineEvent,
+    isFirst: Boolean,
+    isLast: Boolean,
+    resolvedAddresses: Map<String, String>,
+    distanceUnit: DistanceUnit,
+    timeFormat: SimpleDateFormat,
+    onOpenMap: () -> Unit
+) {
+    val nodeColor = when (event) {
+        is TimelineEvent.Stay -> MaterialTheme.colorScheme.primary
+        is TimelineEvent.Trip -> if (event.isDriving) Color(0xFF2563EB) else Color(0xFF0D9488)
+    }
+    val railColor = MaterialTheme.colorScheme.outlineVariant
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(IntrinsicSize.Min)
+    ) {
+        // Vertical timeline rail
+        Column(
+            modifier = Modifier
+                .width(34.dp)
+                .fillMaxHeight(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .weight(0.5f)
+                    .background(if (isFirst) Color.Transparent else railColor)
+            )
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(CircleShape)
+                    .background(nodeColor),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = when (event) {
+                        is TimelineEvent.Stay -> Icons.Outlined.Place
+                        is TimelineEvent.Trip -> if (event.isDriving) Icons.Outlined.DirectionsCar else Icons.AutoMirrored.Outlined.DirectionsWalk
+                    },
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .weight(0.5f)
+                    .background(if (isLast) Color.Transparent else railColor)
+            )
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .padding(vertical = 4.dp)
+        ) {
+            when (event) {
+                is TimelineEvent.Stay -> StayCard(event, resolvedAddresses, timeFormat, onOpenMap)
+                is TimelineEvent.Trip -> TripCard(event, resolvedAddresses, distanceUnit, timeFormat, onOpenMap)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StayCard(
+    stay: TimelineEvent.Stay,
+    resolvedAddresses: Map<String, String>,
+    timeFormat: SimpleDateFormat,
+    onOpenMap: () -> Unit
+) {
+    val label = stay.placeName
+        ?: resolvedAddresses[ReverseGeocoderCache.gridKey(stay.latitude, stay.longitude)]
+        ?: "Stopped at ${GeoMath.formatCoordinates(stay.latitude, stay.longitude)}"
+    val startStr = timeFormat.format(Date(stay.startTimeMillis))
+    val endStr = timeFormat.format(Date(stay.endTimeMillis))
+    val durationStr = GeoMath.formatDuration(stay.durationMillis)
+    val timeSummary = when {
+        stay.isOngoing -> "Since $startStr" + if (stay.durationMillis >= 60_000L) " • $durationStr" else ""
+        stay.durationMillis >= 60_000L -> "$startStr – $endStr • $durationStr"
+        else -> startStr
+    }
+
+    Card(
+        onClick = onOpenMap,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (stay.isOngoing) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                "Now",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    timeSummary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            IconButton(onClick = onOpenMap) {
+                Icon(
+                    Icons.Outlined.Map,
+                    contentDescription = "View on map",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TripCard(
+    trip: TimelineEvent.Trip,
+    resolvedAddresses: Map<String, String>,
+    distanceUnit: DistanceUnit,
+    timeFormat: SimpleDateFormat,
+    onOpenMap: () -> Unit
+) {
+    val accent = if (trip.isDriving) Color(0xFF2563EB) else Color(0xFF0D9488)
+    val startStr = timeFormat.format(Date(trip.startTimeMillis))
+    val endStr = timeFormat.format(Date(trip.endTimeMillis))
+    val fromText = trip.fromLabel
+        ?: resolvedAddresses[ReverseGeocoderCache.gridKey(trip.startLatitude, trip.startLongitude)]
+        ?: GeoMath.formatCoordinates(trip.startLatitude, trip.startLongitude)
+    val toText = trip.toLabel
+        ?: resolvedAddresses[ReverseGeocoderCache.gridKey(trip.endLatitude, trip.endLongitude)]
+        ?: GeoMath.formatCoordinates(trip.endLatitude, trip.endLongitude)
+
+    Card(
+        onClick = onOpenMap,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (trip.isDriving) "Drive" else "Walk",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = accent,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    "$startStr – $endStr",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onOpenMap, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        Icons.Outlined.Map,
+                        contentDescription = "View on map",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Text(
+                "$fromText → $toText",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    GeoMath.formatDistance(trip.distanceMeters, distanceUnit),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    GeoMath.formatDuration(trip.durationMillis),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (trip.averageSpeedKmh >= 2f) {
+                    Text(
+                        "${GeoMath.formatSpeed(trip.averageSpeedKmh, distanceUnit)} avg",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (trip.maxSpeedKmh >= 5f) {
+                    Text(
+                        "${GeoMath.formatSpeed(trip.maxSpeedKmh, distanceUnit)} max",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = accent
+                    )
+                }
+            }
+        }
     }
 }

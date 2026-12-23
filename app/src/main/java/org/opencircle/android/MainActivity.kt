@@ -361,7 +361,10 @@ private fun OpenCircleRootNav(
                     defaultValue = ""
                 })
             ) {
-                LocationHistoryScreen(onBack = { navController.popBackStack() })
+                LocationHistoryScreen(
+                    onBack = { navController.popBackStack() },
+                    onOpenMap = { id -> navController.navigate("map?memberId=$id") }
+                )
             }
             composable(Routes.PLACES) {
                 PlacesScreen()

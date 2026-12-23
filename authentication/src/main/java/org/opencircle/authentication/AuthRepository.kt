@@ -69,6 +69,7 @@ class AuthRepository @Inject constructor(
         credentialStore.clearAll()
         preferencesRepository.clearSignedInUserId()
         preferencesRepository.clearRegisteredDeviceMarker()
+        preferencesRepository.setPermissionsPrompted(false)
         preferencesRepository.setProviderMode(ProviderMode.DEMO)
         preferencesRepository.setPrivacyConsentAccepted(false)
     }
