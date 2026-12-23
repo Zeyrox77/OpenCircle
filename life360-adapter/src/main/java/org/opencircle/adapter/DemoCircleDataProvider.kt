@@ -291,28 +291,92 @@ class DemoCircleDataProvider @Inject constructor(
     fun generateSeedHistory(member: CircleMember, nowMillis: Long = System.currentTimeMillis()): List<LocationHistoryPoint> {
         val loc = member.location ?: return emptyList()
         val points = mutableListOf<LocationHistoryPoint>()
-        val baseHomeLat = 48.1351
-        val baseHomeLon = 11.5820
-        val count = 18
-        for (i in count downTo 1) {
-            val fraction = i.toDouble() / count.toDouble()
-            val t = nowMillis - (i * 90 * 60_000L)
-            val lat = baseHomeLat + (loc.latitude - baseHomeLat) * (1.0 - fraction) + sin(i * 0.7) * 0.002
-            val lon = baseHomeLon + (loc.longitude - baseHomeLon) * (1.0 - fraction) + cos(i * 0.7) * 0.002
-            val driving = i in listOf(3, 4, 5, 11, 12)
+        val homeLat = 48.1351
+        val homeLon = 11.5820
+        val tripStartMs = nowMillis - 48 * 60_000L
+        val distFromHome = kotlin.math.hypot(loc.latitude - homeLat, loc.longitude - homeLon)
+        val destLat = if (distFromHome > 0.004) loc.latitude else 48.1502
+        val destLon = if (distFromHome > 0.004) loc.longitude else 11.5685
+        val destLabel = if (distFromHome > 0.004) loc.placeName ?: "Current Location" else "Tech Hub Office"
+
+        // 1. Morning Stay at Home (2 points so stay duration qualifies cleanly)
+        points += LocationHistoryPoint(
+            memberId = member.id,
+            circleId = member.circleId,
+            latitude = homeLat,
+            longitude = homeLon,
+            accuracyMeters = 7f,
+            speedMetersPerSecond = 0f,
+            batteryPercent = 96,
+            isDriving = false,
+            placeName = "Home",
+            timestampMillis = tripStartMs - 120 * 60_000L
+        )
+        points += LocationHistoryPoint(
+            memberId = member.id,
+            circleId = member.circleId,
+            latitude = homeLat + 0.00005,
+            longitude = homeLon + 0.00004,
+            accuracyMeters = 6f,
+            speedMetersPerSecond = 0f,
+            batteryPercent = 92,
+            isDriving = false,
+            placeName = "Home",
+            timestampMillis = tripStartMs - 2 * 60_000L
+        )
+
+        // 2. Curved 8-point Drive spaced 2 minutes apart so TrailProcessor keeps it as one continuous Trip
+        val dLat = destLat - homeLat
+        val dLon = destLon - homeLon
+        val perpLat = -dLon * 0.28
+        val perpLon = dLat * 0.28
+        val steps = 8
+        for (i in 1..steps) {
+            val f = i.toDouble() / (steps + 1).toDouble()
+            val curve = sin(f * Math.PI)
+            val lat = homeLat + dLat * f + perpLat * curve
+            val lon = homeLon + dLon * f + perpLon * curve
+            val speed = 11f + (sin(f * Math.PI) * 7f).toFloat()
             points += LocationHistoryPoint(
                 memberId = member.id,
                 circleId = member.circleId,
                 latitude = lat,
                 longitude = lon,
-                accuracyMeters = 8f + (i % 5) * 2f,
-                speedMetersPerSecond = if (driving) 14f + (i % 4) * 3f else 0f,
-                batteryPercent = ((member.batteryPercent ?: 70) + (i * 2) % 30).coerceIn(10, 100),
-                isDriving = driving,
-                placeName = if (i >= count - 2) "Home" else if (i <= 2) loc.placeName else null,
-                timestampMillis = t
+                accuracyMeters = 8f + (i % 3) * 2f,
+                speedMetersPerSecond = speed,
+                batteryPercent = (91 - i).coerceAtLeast(15),
+                isDriving = true,
+                placeName = null,
+                timestampMillis = tripStartMs + (i * 2 * 60_000L)
             )
         }
+
+        // 3. Arrival Stay at destination (current location or Office)
+        val arrivalMs = tripStartMs + ((steps + 1) * 2 * 60_000L)
+        points += LocationHistoryPoint(
+            memberId = member.id,
+            circleId = member.circleId,
+            latitude = destLat,
+            longitude = destLon,
+            accuracyMeters = 8f,
+            speedMetersPerSecond = 0f,
+            batteryPercent = member.batteryPercent ?: 80,
+            isDriving = false,
+            placeName = destLabel,
+            timestampMillis = arrivalMs
+        )
+        points += LocationHistoryPoint(
+            memberId = member.id,
+            circleId = member.circleId,
+            latitude = destLat + 0.00004,
+            longitude = destLon - 0.00003,
+            accuracyMeters = 7f,
+            speedMetersPerSecond = 0f,
+            batteryPercent = member.batteryPercent ?: 80,
+            isDriving = false,
+            placeName = destLabel,
+            timestampMillis = (nowMillis - 2 * 60_000L).coerceAtLeast(arrivalMs + 2 * 60_000L)
+        )
         return points
     }
 }

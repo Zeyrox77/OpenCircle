@@ -248,10 +248,80 @@ class TrailAndMotionTest {
         assertTrue(trip.distanceMeters > 1_800.0)
         assertTrue(trip.averageSpeedKmh > 0f)
         assertTrue(trip.maxSpeedKmh >= trip.averageSpeedKmh)
+        assertTrue(trip.points.size >= 4)
+        assertFalse(trip.isApproximate)
 
         val homeStay = events[2] as TimelineEvent.Stay
         assertEquals("Home", homeStay.placeName)
         assertFalse(homeStay.isOngoing)
+    }
+
+    @Test
+    fun timelineBuilder_synthesizesDirectApproximateTripBetweenConsecutiveStays() {
+        val zone = ZoneOffset.UTC
+        val now = Instant.parse("2026-12-23T12:00:00Z").toEpochMilli()
+        val home = Place(id = "p-home", circleId = "c1", name = "Home", latitude = 48.1351, longitude = 11.5820, radiusMeters = 120.0)
+        val office = Place(id = "p-office", circleId = "c1", name = "Office", latitude = 48.1551, longitude = 11.5820, radiusMeters = 120.0)
+
+        val points = listOf(
+            LocationHistoryPoint(1, "m1", "c1", 48.1351, 11.5820, 8f, 0f, timestampMillis = Instant.parse("2026-12-23T07:50:00Z").toEpochMilli()),
+            LocationHistoryPoint(2, "m1", "c1", 48.1351, 11.5820, 8f, 0f, timestampMillis = Instant.parse("2026-12-23T08:00:00Z").toEpochMilli()),
+            // No intermediate moving points — jump directly to Office 12 min later (~2.2 km)
+            LocationHistoryPoint(3, "m1", "c1", 48.1551, 11.5820, 8f, 0f, timestampMillis = Instant.parse("2026-12-23T08:12:00Z").toEpochMilli()),
+            LocationHistoryPoint(4, "m1", "c1", 48.1551, 11.5820, 8f, 0f, timestampMillis = Instant.parse("2026-12-23T11:50:00Z").toEpochMilli())
+        )
+
+        val groups = TimelineBuilder.build(points, listOf(home, office), null, now, zone)
+        assertEquals(1, groups.size)
+        val events = groups[0].events
+        assertEquals(3, events.size)
+        assertEquals("Office", (events[0] as TimelineEvent.Stay).placeName)
+        val directTrip = events[1] as TimelineEvent.Trip
+        assertTrue(directTrip.isApproximate)
+        assertEquals("Home", directTrip.fromLabel)
+        assertEquals("Office", directTrip.toLabel)
+        assertEquals(2, directTrip.points.size)
+        assertTrue(directTrip.distanceMeters > 2_000.0)
+        assertEquals("Home", (events[2] as TimelineEvent.Stay).placeName)
+    }
+
+    @Test
+    fun timelineBuilder_buildsValidTripFromContinuousDemoStyleSeedRoute() {
+        val zone = ZoneOffset.UTC
+        val now = Instant.parse("2026-12-23T12:00:00Z").toEpochMilli()
+        val tripStart = now - 48 * 60_000L
+        val pts = mutableListOf(
+            LocationHistoryPoint(1, "m1", "c1", 48.1351, 11.5820, 7f, 0f, placeName = "Home", timestampMillis = tripStart - 120 * 60_000L),
+            LocationHistoryPoint(2, "m1", "c1", 48.13515, 11.58204, 6f, 0f, placeName = "Home", timestampMillis = tripStart - 2 * 60_000L)
+        )
+        for (i in 1..8) {
+            val f = i / 9.0
+            pts += LocationHistoryPoint(
+                id = 2L + i,
+                memberId = "m1",
+                circleId = "c1",
+                latitude = 48.1351 + 0.0151 * f,
+                longitude = 11.5820 - 0.0135 * f,
+                accuracyMeters = 8f,
+                speedMetersPerSecond = 13f,
+                isDriving = true,
+                timestampMillis = tripStart + i * 2 * 60_000L
+            )
+        }
+        val arr = tripStart + 18 * 60_000L
+        pts += LocationHistoryPoint(11, "m1", "c1", 48.1502, 11.5685, 8f, 0f, placeName = "Tech Hub Office", timestampMillis = arr)
+        pts += LocationHistoryPoint(12, "m1", "c1", 48.15024, 11.56847, 7f, 0f, placeName = "Tech Hub Office", timestampMillis = now - 2 * 60_000L)
+
+        val groups = TimelineBuilder.build(pts, emptyList(), null, now, zone)
+        assertEquals(1, groups.size)
+        assertEquals(1, groups[0].tripCount)
+        assertEquals(2, groups[0].stayCount)
+        val trip = groups[0].events[1] as TimelineEvent.Trip
+        assertFalse(trip.isApproximate)
+        assertTrue(trip.isDriving)
+        assertEquals("Home", trip.fromLabel)
+        assertEquals("Tech Hub Office", trip.toLabel)
+        assertTrue(trip.points.size >= 8)
     }
 
     @Test

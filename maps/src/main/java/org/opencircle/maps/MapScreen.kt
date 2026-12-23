@@ -624,161 +624,161 @@ fun MapScreen(
             }
         }
 
-        // Subtle live status pill
-        Surface(
-            tonalElevation = 3.dp,
-            shape = RoundedCornerShape(50),
+        // Bottom overlay column: live status pill stacks dynamically above the peek card (never overlaps)
+        Column(
             modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(
-                    start = 12.dp,
-                    bottom = if (state.selectedMember != null) 168.dp else 14.dp
-                )
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            val pillText = buildString {
-                if (state.isSyncing) append("Syncing...")
-                else append("Live • ${state.foregroundSyncSeconds}s")
-                if (state.shareOwnLocation) {
-                    append(" • ")
-                    append(
-                        when (state.motionMode) {
-                            MotionMode.STATIONARY -> "Eco"
-                            MotionMode.MOVING -> "Moving"
-                            MotionMode.DRIVING -> "Driving"
-                        }
-                    )
-                }
-            }
-            Text(
-                text = pillText,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-            )
-        }
-
-        // Bottom member peek card with real avatar photo, distance, and quick actions
-        state.selectedMember?.let { member ->
-            val accent = runCatching { Color(AndroidColor.parseColor(member.avatarColorHex)) }
-                .getOrDefault(MaterialTheme.colorScheme.primary)
-            val loc = member.location
-            val distanceFromSelf = if (state.selfLocation != null && loc != null &&
-                (state.selfLocation!!.latitude != loc.latitude || state.selfLocation!!.longitude != loc.longitude)
+            Surface(
+                tonalElevation = 3.dp,
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.align(Alignment.Start)
             ) {
-                GeoMath.haversineDistanceMeters(
-                    state.selfLocation!!.latitude, state.selfLocation!!.longitude,
-                    loc.latitude, loc.longitude
-                ).takeIf { it >= 25.0 }
-            } else null
-
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
-                elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .padding(12.dp)
-            ) {
-                Column(modifier = Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .size(48.dp)
-                                .border(2.dp, accent, CircleShape)
-                                .padding(2.dp)
-                                .clip(CircleShape)
-                                .background(accent.copy(alpha = 0.2f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(member.initials, color = accent, fontWeight = FontWeight.Bold)
-                            if (!member.avatarUrl.isNullOrBlank()) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(context)
-                                        .data(member.avatarUrl)
-                                        .crossfade(true)
-                                        .build(),
-                                    contentDescription = member.displayName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .clip(CircleShape)
-                                )
+                val pillText = buildString {
+                    if (state.isSyncing) append("Syncing...")
+                    else append("Live • ${state.foregroundSyncSeconds}s")
+                    if (state.shareOwnLocation) {
+                        append(" • ")
+                        append(
+                            when (state.motionMode) {
+                                MotionMode.STATIONARY -> "Eco"
+                                MotionMode.MOVING -> "Moving"
+                                MotionMode.DRIVING -> "Driving"
                             }
-                        }
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(member.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                            Text(
-                                when {
-                                    loc?.isDriving == true -> "Driving • ${GeoMath.formatSpeed(loc.speedKmh, state.distanceUnit)}"
-                                    !loc?.placeName.isNullOrBlank() -> "At ${loc?.placeName}"
-                                    else -> loc?.addressLine ?: "Location unknown"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            val metaLine = buildString {
-                                append("Battery ${member.batteryPercent ?: "?"}%")
-                                append(" • ${GeoMath.formatRelativeTime(member.lastUpdatedMillis)}")
-                                if (distanceFromSelf != null) {
-                                    append(" • ${GeoMath.formatDistance(distanceFromSelf, state.distanceUnit)} away")
-                                }
-                            }
-                            Text(metaLine, style = MaterialTheme.typography.labelSmall)
-                            if (!member.locationIssueTitle.isNullOrBlank() || member.isDisconnected) {
-                                Text(
-                                    member.locationIssueTitle ?: "Device disconnected",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                        }
-                        IconButton(onClick = { viewModel.selectMember(null) }) {
-                            Icon(Icons.Outlined.Close, contentDescription = "Close")
-                        }
+                        )
                     }
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        OutlinedButton(
-                            enabled = loc != null,
-                            onClick = {
-                                if (loc != null) {
-                                    val label = Uri.encode(member.displayName)
-                                    val uri = Uri.parse("geo:${loc.latitude},${loc.longitude}?q=${loc.latitude},${loc.longitude}($label)")
-                                    val intent = Intent(Intent.ACTION_VIEW, uri)
-                                    runCatching { context.startActivity(intent) }
-                                        .onFailure {
-                                            Toast.makeText(context, "No maps app installed", Toast.LENGTH_SHORT).show()
-                                        }
+                }
+                Text(
+                    text = pillText,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+
+            // Bottom member peek card with real avatar photo, distance, and quick actions
+            state.selectedMember?.let { member ->
+                val accent = runCatching { Color(AndroidColor.parseColor(member.avatarColorHex)) }
+                    .getOrDefault(MaterialTheme.colorScheme.primary)
+                val loc = member.location
+                val distanceFromSelf = if (state.selfLocation != null && loc != null &&
+                    (state.selfLocation!!.latitude != loc.latitude || state.selfLocation!!.longitude != loc.longitude)
+                ) {
+                    GeoMath.haversineDistanceMeters(
+                        state.selfLocation!!.latitude, state.selfLocation!!.longitude,
+                        loc.latitude, loc.longitude
+                    ).takeIf { it >= 25.0 }
+                } else null
+
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+                    elevation = CardDefaults.cardElevation(defaultElevation = 6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .border(2.dp, accent, CircleShape)
+                                    .padding(2.dp)
+                                    .clip(CircleShape)
+                                    .background(accent.copy(alpha = 0.2f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(member.initials, color = accent, fontWeight = FontWeight.Bold)
+                                if (!member.avatarUrl.isNullOrBlank()) {
+                                    AsyncImage(
+                                        model = ImageRequest.Builder(context)
+                                            .data(member.avatarUrl)
+                                            .crossfade(true)
+                                            .build(),
+                                        contentDescription = member.displayName,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(CircleShape)
+                                    )
                                 }
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Outlined.Navigation, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Navigate")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    val msg = viewModel.pingMember(member.circleId, member.id)
-                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(member.displayName, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                Text(
+                                    when {
+                                        loc?.isDriving == true -> "Driving • ${GeoMath.formatSpeed(loc.speedKmh, state.distanceUnit)}"
+                                        !loc?.placeName.isNullOrBlank() -> "At ${loc?.placeName}"
+                                        else -> loc?.addressLine ?: "Location unknown"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                val metaLine = buildString {
+                                    append("Battery ${member.batteryPercent ?: "?"}%")
+                                    append(" • ${GeoMath.formatRelativeTime(member.lastUpdatedMillis)}")
+                                    if (distanceFromSelf != null) {
+                                        append(" • ${GeoMath.formatDistance(distanceFromSelf, state.distanceUnit)} away")
+                                    }
                                 }
-                            },
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Ping")
+                                Text(metaLine, style = MaterialTheme.typography.labelSmall)
+                                if (!member.locationIssueTitle.isNullOrBlank() || member.isDisconnected) {
+                                    Text(
+                                        member.locationIssueTitle ?: "Device disconnected",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { viewModel.selectMember(null) }) {
+                                Icon(Icons.Outlined.Close, contentDescription = "Close")
+                            }
                         }
-                        Button(
-                            onClick = { onOpenMemberDetail(member.id) },
-                            modifier = Modifier.weight(1f)
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Details")
+                            OutlinedButton(
+                                enabled = loc != null,
+                                onClick = {
+                                    if (loc != null) {
+                                        val label = Uri.encode(member.displayName)
+                                        val uri = Uri.parse("geo:${loc.latitude},${loc.longitude}?q=${loc.latitude},${loc.longitude}($label)")
+                                        val intent = Intent(Intent.ACTION_VIEW, uri)
+                                        runCatching { context.startActivity(intent) }
+                                            .onFailure {
+                                                Toast.makeText(context, "No maps app installed", Toast.LENGTH_SHORT).show()
+                                            }
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Outlined.Navigation, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Navigate")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val msg = viewModel.pingMember(member.circleId, member.id)
+                                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(Icons.Outlined.MyLocation, null, Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Ping")
+                            }
+                            Button(
+                                onClick = { onOpenMemberDetail(member.id) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("Details")
+                            }
                         }
                     }
                 }

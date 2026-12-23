@@ -89,6 +89,8 @@ class DeviceMotionMonitor @Inject constructor(
     fun start(onWake: (reason: String) -> Unit) {
         if (!running.compareAndSet(false, true)) {
             wakeCallback = onWake
+            armSignificantMotion()
+            registerStepDetectorIfPermitted()
             return
         }
         wakeCallback = onWake

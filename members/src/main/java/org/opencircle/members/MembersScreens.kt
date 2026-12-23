@@ -99,7 +99,10 @@ import org.opencircle.core.model.DayTimelineGroup
 import org.opencircle.core.model.DistanceUnit
 import org.opencircle.core.model.DrivingSummary
 import org.opencircle.core.model.LocationHistoryPoint
+import org.opencircle.core.model.MapStyle
+import org.opencircle.core.model.Place
 import org.opencircle.core.model.ProviderMode
+import org.opencircle.core.model.ThemeMode
 import org.opencircle.core.model.TimelineEvent
 import org.opencircle.core.model.TrailSegment
 import org.opencircle.core.result.AppResult
@@ -648,7 +651,10 @@ data class HistoryUiState(
     val resolvedAddresses: Map<String, String> = emptyMap(),
     val isRefreshingServer: Boolean = false,
     val summary: DrivingSummary? = null,
-    val distanceUnit: DistanceUnit = DistanceUnit.METRIC
+    val distanceUnit: DistanceUnit = DistanceUnit.METRIC,
+    val mapStyle: MapStyle = MapStyle.OSM_AUTO,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val places: List<Place> = emptyList()
 )
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -729,7 +735,10 @@ class LocationHistoryViewModel @Inject constructor(
             resolvedAddresses = controls.resolvedAddresses,
             isRefreshingServer = controls.isRefreshingServer,
             summary = chosen?.let { LocationAnalyticsCalculator.summarize(it.id, pts) },
-            distanceUnit = prefs.distanceUnit
+            distanceUnit = prefs.distanceUnit,
+            mapStyle = prefs.mapStyle,
+            themeMode = prefs.themeMode,
+            places = memberPlaces
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HistoryUiState())
 
@@ -839,6 +848,7 @@ fun LocationHistoryScreen(
     val dateFormat = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
     val timeOnlyFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var selectedEvent by remember { mutableStateOf<TimelineEvent?>(null) }
 
     LaunchedEffect(state.selectedMember?.id, state.selectedMember?.circleId, state.range) {
         viewModel.ensureServerHistoryLoaded(state.selectedMember, state.range)
@@ -935,6 +945,13 @@ fun LocationHistoryScreen(
                 state.summary?.let { s ->
                     val totalStops = state.dayGroups.sumOf { it.stayCount }
                     val totalTrips = state.dayGroups.sumOf { it.tripCount }
+                    val reconciledDistance = maxOf(s.totalDistanceMeters, state.dayGroups.sumOf { it.totalDistanceMeters })
+                    val reconciledMaxSpeed = maxOf(
+                        s.maxSpeedKmh,
+                        state.dayGroups.flatMap { it.events }
+                            .filterIsInstance<TimelineEvent.Trip>()
+                            .maxOfOrNull { it.maxSpeedKmh } ?: 0f
+                    )
                     item {
                         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
                             Row(
@@ -945,7 +962,7 @@ fun LocationHistoryScreen(
                             ) {
                                 Column {
                                     Text("Distance", style = MaterialTheme.typography.labelSmall)
-                                    Text(GeoMath.formatDistance(s.totalDistanceMeters, state.distanceUnit), fontWeight = FontWeight.Bold)
+                                    Text(GeoMath.formatDistance(reconciledDistance, state.distanceUnit), fontWeight = FontWeight.Bold)
                                 }
                                 Column {
                                     Text("Trips", style = MaterialTheme.typography.labelSmall)
@@ -957,7 +974,7 @@ fun LocationHistoryScreen(
                                 }
                                 Column {
                                     Text("Max Speed", style = MaterialTheme.typography.labelSmall)
-                                    Text(GeoMath.formatSpeed(s.maxSpeedKmh, state.distanceUnit), fontWeight = FontWeight.Bold)
+                                    Text(GeoMath.formatSpeed(reconciledMaxSpeed, state.distanceUnit), fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
@@ -1043,9 +1060,7 @@ fun LocationHistoryScreen(
                                     resolvedAddresses = state.resolvedAddresses,
                                     distanceUnit = state.distanceUnit,
                                     timeFormat = timeOnlyFormat,
-                                    onOpenMap = {
-                                        state.selectedMember?.id?.let(onOpenMap)
-                                    }
+                                    onInspectEvent = { selectedEvent = event }
                                 )
                             }
                         }
@@ -1115,6 +1130,24 @@ fun LocationHistoryScreen(
         }
     }
 
+    selectedEvent?.let { ev ->
+        val matchedPlace = if (ev is TimelineEvent.Stay && ev.placeId != null) {
+            state.places.firstOrNull { it.id == ev.placeId }
+        } else null
+        HistoryEventDetailDialog(
+            event = ev,
+            memberName = state.selectedMember?.displayName.orEmpty(),
+            memberId = state.selectedMember?.id,
+            resolvedAddresses = state.resolvedAddresses,
+            matchedPlace = matchedPlace,
+            mapStyle = state.mapStyle,
+            themeMode = state.themeMode,
+            distanceUnit = state.distanceUnit,
+            onDismiss = { selectedEvent = null },
+            onOpenLiveMap = onOpenMap
+        )
+    }
+
     if (showClearConfirm) {
         val memberName = state.selectedMember?.firstName ?: "this member"
         AlertDialog(
@@ -1148,7 +1181,7 @@ private fun TimelineEventRow(
     resolvedAddresses: Map<String, String>,
     distanceUnit: DistanceUnit,
     timeFormat: SimpleDateFormat,
-    onOpenMap: () -> Unit
+    onInspectEvent: () -> Unit
 ) {
     val nodeColor = when (event) {
         is TimelineEvent.Stay -> MaterialTheme.colorScheme.primary
@@ -1207,8 +1240,8 @@ private fun TimelineEventRow(
                 .padding(vertical = 4.dp)
         ) {
             when (event) {
-                is TimelineEvent.Stay -> StayCard(event, resolvedAddresses, timeFormat, onOpenMap)
-                is TimelineEvent.Trip -> TripCard(event, resolvedAddresses, distanceUnit, timeFormat, onOpenMap)
+                is TimelineEvent.Stay -> StayCard(event, resolvedAddresses, timeFormat, onInspectEvent)
+                is TimelineEvent.Trip -> TripCard(event, resolvedAddresses, distanceUnit, timeFormat, onInspectEvent)
             }
         }
     }
@@ -1219,7 +1252,7 @@ private fun StayCard(
     stay: TimelineEvent.Stay,
     resolvedAddresses: Map<String, String>,
     timeFormat: SimpleDateFormat,
-    onOpenMap: () -> Unit
+    onInspectEvent: () -> Unit
 ) {
     val label = stay.placeName
         ?: resolvedAddresses[ReverseGeocoderCache.gridKey(stay.latitude, stay.longitude)]
@@ -1234,7 +1267,7 @@ private fun StayCard(
     }
 
     Card(
-        onClick = onOpenMap,
+        onClick = onInspectEvent,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1276,10 +1309,10 @@ private fun StayCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            IconButton(onClick = onOpenMap) {
+            IconButton(onClick = onInspectEvent) {
                 Icon(
                     Icons.Outlined.Map,
-                    contentDescription = "View on map",
+                    contentDescription = "Inspect stop on map",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.size(20.dp)
                 )
@@ -1294,7 +1327,7 @@ private fun TripCard(
     resolvedAddresses: Map<String, String>,
     distanceUnit: DistanceUnit,
     timeFormat: SimpleDateFormat,
-    onOpenMap: () -> Unit
+    onInspectEvent: () -> Unit
 ) {
     val accent = if (trip.isDriving) Color(0xFF2563EB) else Color(0xFF0D9488)
     val startStr = timeFormat.format(Date(trip.startTimeMillis))
@@ -1305,9 +1338,10 @@ private fun TripCard(
     val toText = trip.toLabel
         ?: resolvedAddresses[ReverseGeocoderCache.gridKey(trip.endLatitude, trip.endLongitude)]
         ?: GeoMath.formatCoordinates(trip.endLatitude, trip.endLongitude)
+    val distPrefix = if (trip.isApproximate) "~" else ""
 
     Card(
-        onClick = onOpenMap,
+        onClick = onInspectEvent,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1315,7 +1349,7 @@ private fun TripCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp)
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -1331,10 +1365,10 @@ private fun TripCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = onOpenMap, modifier = Modifier.size(28.dp)) {
+                IconButton(onClick = onInspectEvent, modifier = Modifier.size(28.dp)) {
                     Icon(
                         Icons.Outlined.Map,
-                        contentDescription = "View on map",
+                        contentDescription = "Inspect route on map",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp)
                     )
@@ -1345,12 +1379,19 @@ private fun TripCard(
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
+            TripRouteMiniPreview(
+                trip = trip,
+                accentColor = accent,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(88.dp)
+            )
             Row(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    GeoMath.formatDistance(trip.distanceMeters, distanceUnit),
+                    distPrefix + GeoMath.formatDistance(trip.distanceMeters, distanceUnit),
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold
                 )

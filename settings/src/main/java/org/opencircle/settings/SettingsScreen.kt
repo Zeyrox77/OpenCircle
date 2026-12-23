@@ -11,6 +11,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -202,6 +204,7 @@ class SettingsViewModel @Inject constructor(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
     onOpenLife360Login: () -> Unit = {},
@@ -434,7 +437,10 @@ fun SettingsScreen(
                         }
                     }
                     if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted || !readiness.hasActivityRecognition) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
                             if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                 AssistChip(
                                     onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
@@ -543,7 +549,10 @@ fun SettingsScreen(
                         Text("Sync & Local Alert Rules", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
                     Text("Live foreground refresh:", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         listOf(10, 15, 20, 30, 45).forEach { sec ->
                             FilterChip(
                                 selected = prefs.foregroundSyncIntervalSeconds == sec,
@@ -598,14 +607,14 @@ fun SettingsScreen(
             }
         }
 
-        // Privacy & Storage
+        // Data & Storage
         item {
             Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Outlined.Security, null, tint = MaterialTheme.colorScheme.primary)
                         Spacer(Modifier.width(8.dp))
-                        Text("Privacy, Storage & License", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("Data & Storage", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                     }
                     Text("Local history retention:", style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -622,13 +631,29 @@ fun SettingsScreen(
                         Spacer(Modifier.width(6.dp))
                         Text("Clear Local Cache")
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        "OpenCircle v0.1.5 • License: GPL-3.0-or-later\nZero ads • Zero analytics SDKs • Android Keystore AES-256-GCM",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
+            }
+        }
+
+        // Minimal Open-Source Version Footer
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    "OpenCircle v0.1.6 • GPL-3.0 Open Source",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    "Zero ads • Zero tracking • Encrypted with Android Keystore",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                )
             }
         }
     }
@@ -652,7 +677,7 @@ fun SettingsScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.5 Location Sync Report")
+                appendLine("OpenCircle v0.1.6 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -759,6 +784,18 @@ fun SettingsScreen(
             onDismissRequest = { showReadinessDialog = false },
             title = { Text("Keep Location Sharing Reliable") },
             text = {
+                val dialogView = LocalView.current
+                DisposableEffect(dialogView) {
+                    val listener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+                        if (hasFocus) triggerReadinessRefresh()
+                    }
+                    dialogView.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+                    onDispose {
+                        if (dialogView.viewTreeObserver.isAlive) {
+                            dialogView.viewTreeObserver.removeOnWindowFocusChangeListener(listener)
+                        }
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         "To keep sharing your location reliably when OpenCircle is closed or the screen is off:",

@@ -13,6 +13,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -236,7 +238,7 @@ class DashboardViewModel @Inject constructor(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     onOpenMap: () -> Unit,
@@ -529,7 +531,10 @@ fun DashboardScreen(
                                 )
                             }
                             if (!readiness.hasBackgroundLocation || !readiness.isBatteryUnrestricted || !readiness.hasActivityRecognition) {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                                         AssistChip(
                                             onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
@@ -718,7 +723,7 @@ fun DashboardScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.5 Location Sync Report")
+                appendLine("OpenCircle v0.1.6 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -780,6 +785,18 @@ fun DashboardScreen(
             onDismissRequest = { showReadinessDialog = false },
             title = { Text("Keep Location Sharing Reliable") },
             text = {
+                val dialogView = LocalView.current
+                DisposableEffect(dialogView) {
+                    val listener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus ->
+                        if (hasFocus) triggerReadinessRefresh()
+                    }
+                    dialogView.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+                    onDispose {
+                        if (dialogView.viewTreeObserver.isAlive) {
+                            dialogView.viewTreeObserver.removeOnWindowFocusChangeListener(listener)
+                        }
+                    }
+                }
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         "To keep sharing your location reliably when OpenCircle is closed or the screen is off:",

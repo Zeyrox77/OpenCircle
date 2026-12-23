@@ -111,7 +111,7 @@ object BackgroundReadinessHelper {
         val initial = check(context)
         var last = initial
         onUpdate(initial)
-        val delays = listOf(250L, 350L, 600L, 800L)
+        val delays = listOf(150L, 300L, 500L, 800L, 1200L)
         for (waitMs in delays) {
             delay(waitMs)
             val current = check(context)

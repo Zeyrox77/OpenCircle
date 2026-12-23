@@ -250,7 +250,9 @@ sealed interface TimelineEvent {
         val maxSpeedKmh: Float,
         override val startTimeMillis: Long,
         override val endTimeMillis: Long,
-        val pointCount: Int
+        val pointCount: Int,
+        val points: List<LocationHistoryPoint> = emptyList(),
+        val isApproximate: Boolean = false
     ) : TimelineEvent
 }
 

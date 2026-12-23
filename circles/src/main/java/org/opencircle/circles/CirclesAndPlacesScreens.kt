@@ -353,6 +353,36 @@ fun PlacesScreen(
                 )
             }
 
+            if (state.places.isEmpty()) {
+                item {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Outlined.Place,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text("No places yet", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Tap + to add a custom local geofence for arrival and departure alerts.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
             items(state.places, key = { it.id }) { place ->
                 val insideMembers = state.members.filter { m ->
                     val loc = m.location ?: return@filter false
@@ -407,8 +437,9 @@ fun PlacesScreen(
     }
 
     if (showCreateDialog) {
-        val defaultLat = state.members.firstOrNull()?.location?.latitude ?: 48.1351
-        val defaultLon = state.members.firstOrNull()?.location?.longitude ?: 11.5820
+        val fallbackLoc = state.members.firstNotNullOfOrNull { it.location }
+        val defaultLat = fallbackLoc?.latitude ?: 48.1351
+        val defaultLon = fallbackLoc?.longitude ?: 11.5820
         CreateLocalPlaceDialog(
             defaultLat = defaultLat,
             defaultLon = defaultLon,

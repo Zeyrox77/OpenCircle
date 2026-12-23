@@ -1,0 +1,747 @@
+package org.opencircle.members
+
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color as AndroidColor
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.drawable.BitmapDrawable
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.Canvas as ComposeCanvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.DirectionsWalk
+import androidx.compose.material.icons.outlined.CenterFocusStrong
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DirectionsCar
+import androidx.compose.material.icons.outlined.Map
+import androidx.compose.material.icons.outlined.Navigation
+import androidx.compose.material.icons.outlined.Place
+import androidx.compose.material3.Button
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SmallFloatingActionButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.opencircle.core.geo.GeoMath
+import org.opencircle.core.model.DistanceUnit
+import org.opencircle.core.model.MapStyle
+import org.opencircle.core.model.Place
+import org.opencircle.core.model.ThemeMode
+import org.opencircle.core.model.TimelineEvent
+import org.opencircle.location.device.ReverseGeocoderCache
+import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
+import org.osmdroid.tileprovider.tilesource.TileSourceFactory
+import org.osmdroid.tileprovider.tilesource.XYTileSource
+import org.osmdroid.util.BoundingBox
+import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.MapView
+import org.osmdroid.views.overlay.CopyrightOverlay
+import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polygon
+import org.osmdroid.views.overlay.Polyline
+import org.osmdroid.views.overlay.TilesOverlay
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.cos
+
+private val StartPinColor = Color(0xFF16A34A)
+private val EndPinColor = Color(0xFFDC2626)
+private val DriveColor = Color(0xFF2563EB)
+private val WalkColor = Color(0xFF0D9488)
+
+/**
+ * Lightweight, offline Compose Canvas mini-preview showing the exact shape of a trip route
+ * directly inside each Timeline Trip card at 60 FPS with zero map-tile overhead.
+ */
+@Composable
+fun TripRouteMiniPreview(
+    trip: TimelineEvent.Trip,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    val bgColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    val gridColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
+    val badgeBg = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f)
+    val badgeFg = MaterialTheme.colorScheme.onSurface
+
+    val coords = remember(trip.id, trip.points) {
+        if (trip.points.size >= 2) {
+            trip.points.map { it.latitude to it.longitude }
+        } else {
+            listOf(
+                trip.startLatitude to trip.startLongitude,
+                trip.endLatitude to trip.endLongitude
+            )
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(bgColor)
+    ) {
+        ComposeCanvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+            if (w <= 0f || h <= 0f) return@ComposeCanvas
+
+            // Subtle map-style grid lines
+            val gridStepX = w / 5f
+            val gridStepY = h / 3f
+            for (i in 1..4) {
+                drawLine(gridColor, Offset(gridStepX * i, 0f), Offset(gridStepX * i, h), strokeWidth = 1f)
+            }
+            for (j in 1..2) {
+                drawLine(gridColor, Offset(0f, gridStepY * j), Offset(w, gridStepY * j), strokeWidth = 1f)
+            }
+
+            if (coords.isEmpty()) return@ComposeCanvas
+
+            val midLat = coords.map { it.first }.average()
+            val cosLat = cos(Math.toRadians(midLat)).coerceAtLeast(0.2)
+
+            val xs = coords.map { it.second * cosLat }
+            val ys = coords.map { it.first }
+            val minX = xs.minOrNull() ?: 0.0
+            val maxX = xs.maxOrNull() ?: 0.0
+            val minY = ys.minOrNull() ?: 0.0
+            val maxY = ys.maxOrNull() ?: 0.0
+
+            val spanX = (maxX - minX).coerceAtLeast(1e-6)
+            val spanY = (maxY - minY).coerceAtLeast(1e-6)
+
+            val padX = 24.dp.toPx()
+            val padY = 16.dp.toPx()
+            val availW = (w - padX * 2f).coerceAtLeast(10f)
+            val availH = (h - padY * 2f).coerceAtLeast(10f)
+            val scale = minOf(availW / spanX, availH / spanY)
+
+            val drawnW = (spanX * scale).toFloat()
+            val drawnH = (spanY * scale).toFloat()
+            val offsetX = (w - drawnW) / 2f
+            val offsetY = (h - drawnH) / 2f
+
+            fun toOffset(index: Int): Offset {
+                val x = offsetX + ((xs[index] - minX) * scale).toFloat()
+                // Latitude increases upward while Canvas Y increases downward
+                val y = offsetY + drawnH - ((ys[index] - minY) * scale).toFloat()
+                return Offset(x, y)
+            }
+
+            val offsets = coords.indices.map(::toOffset)
+            if (offsets.size >= 2) {
+                val path = Path().apply {
+                    moveTo(offsets.first().x, offsets.first().y)
+                    for (i in 1 until offsets.size) {
+                        lineTo(offsets[i].x, offsets[i].y)
+                    }
+                }
+                // Soft outer casing for crisp readability
+                drawPath(
+                    path = path,
+                    color = Color.White.copy(alpha = 0.65f),
+                    style = Stroke(width = 6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+                drawPath(
+                    path = path,
+                    color = accentColor,
+                    style = Stroke(
+                        width = 3.5.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                        pathEffect = if (trip.isApproximate) {
+                            PathEffect.dashPathEffect(floatArrayOf(12f, 9f), 0f)
+                        } else null
+                    )
+                )
+            }
+
+            val startPt = offsets.first()
+            val endPt = offsets.last()
+            val outerR = 6.5.dp.toPx()
+            val innerR = 4.2.dp.toPx()
+            drawCircle(Color.White, radius = outerR, center = startPt)
+            drawCircle(StartPinColor, radius = innerR, center = startPt)
+            drawCircle(Color.White, radius = outerR, center = endPt)
+            drawCircle(EndPinColor, radius = innerR, center = endPt)
+        }
+
+        Surface(
+            color = badgeBg,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(6.dp)
+        ) {
+            Text(
+                text = if (trip.isApproximate) "Direct • Tap for map" else "View route",
+                style = MaterialTheme.typography.labelSmall,
+                color = badgeFg,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            )
+        }
+    }
+}
+
+/**
+ * Interactive osmdroid detail dialog shown when tapping any Stay or Trip in Location History.
+ */
+@Composable
+fun HistoryEventDetailDialog(
+    event: TimelineEvent,
+    memberName: String,
+    memberId: String?,
+    resolvedAddresses: Map<String, String>,
+    matchedPlace: Place?,
+    mapStyle: MapStyle,
+    themeMode: ThemeMode,
+    distanceUnit: DistanceUnit,
+    onDismiss: () -> Unit,
+    onOpenLiveMap: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val isSystemDark = isSystemInDarkTheme()
+    val isAppDark = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemDark
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
+    }
+    val effectiveDarkTiles = mapStyle == MapStyle.OSM_DARK ||
+        (mapStyle == MapStyle.OSM_AUTO && isAppDark)
+
+    val dateTimeFmt = remember { SimpleDateFormat("EEE, MMM d", Locale.getDefault()) }
+    val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
+
+    val mapView = remember {
+        MapView(context).apply {
+            setMultiTouchControls(true)
+            controller.setZoom(14.5)
+        }
+    }
+
+    val fitCamera: () -> Unit = {
+        mapView.post {
+            when (event) {
+                is TimelineEvent.Trip -> {
+                    val pts = routeGeoPoints(event)
+                    if (pts.size >= 2) {
+                        val minLat = pts.minOf { it.latitude }
+                        val maxLat = pts.maxOf { it.latitude }
+                        val minLon = pts.minOf { it.longitude }
+                        val maxLon = pts.maxOf { it.longitude }
+                        if ((maxLat - minLat) < 0.0005 && (maxLon - minLon) < 0.0005) {
+                            mapView.controller.setZoom(16.0)
+                            mapView.controller.setCenter(pts.first())
+                        } else {
+                            runCatching {
+                                mapView.zoomToBoundingBox(BoundingBox.fromGeoPoints(pts), true, 90)
+                            }.onFailure {
+                                mapView.controller.setZoom(14.0)
+                                mapView.controller.setCenter(pts.first())
+                            }
+                        }
+                    } else if (pts.isNotEmpty()) {
+                        mapView.controller.setZoom(15.5)
+                        mapView.controller.setCenter(pts.first())
+                    }
+                }
+                is TimelineEvent.Stay -> {
+                    mapView.controller.setZoom(16.0)
+                    mapView.controller.setCenter(GeoPoint(event.latitude, event.longitude))
+                }
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, mapView) {
+        val observer = LifecycleEventObserver { _, ev ->
+            when (ev) {
+                Lifecycle.Event.ON_RESUME -> mapView.onResume()
+                Lifecycle.Event.ON_PAUSE -> mapView.onPause()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        fitCamera()
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            mapView.onDetach()
+        }
+    }
+
+    val title = when (event) {
+        is TimelineEvent.Trip -> if (event.isDriving) "Drive Route" else "Walk Route"
+        is TimelineEvent.Stay -> "Stop Details"
+    }
+    val subtitle = buildString {
+        append(memberName.ifBlank { "Member" })
+        append(" • ")
+        append(dateTimeFmt.format(Date(event.startTimeMillis)))
+        append(" • ")
+        append(timeFmt.format(Date(event.startTimeMillis)))
+        if (event.endTimeMillis > event.startTimeMillis) {
+            append(" – ")
+            append(timeFmt.format(Date(event.endTimeMillis)))
+        }
+    }
+
+    val density = context.resources.displayMetrics.density
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(20.dp),
+            tonalElevation = 6.dp,
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val headerColor = when (event) {
+                        is TimelineEvent.Trip -> if (event.isDriving) DriveColor else WalkColor
+                        is TimelineEvent.Stay -> MaterialTheme.colorScheme.primary
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(headerColor.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = when (event) {
+                                is TimelineEvent.Trip -> if (event.isDriving) Icons.Outlined.DirectionsCar else Icons.AutoMirrored.Outlined.DirectionsWalk
+                                is TimelineEvent.Stay -> Icons.Outlined.Place
+                            },
+                            contentDescription = null,
+                            tint = headerColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Outlined.Close, contentDescription = "Close")
+                    }
+                }
+
+                // Interactive osmdroid map
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                ) {
+                    AndroidView(
+                        factory = { mapView },
+                        update = { mv ->
+                            val targetSource = tileSourceForHistory(mapStyle)
+                            if (mv.tileProvider.tileSource.name() != targetSource.name()) {
+                                mv.setTileSource(targetSource)
+                            }
+                            mv.overlayManager.tilesOverlay.setColorFilter(
+                                if (effectiveDarkTiles) TilesOverlay.INVERT_COLORS else null
+                            )
+                            if (effectiveDarkTiles) {
+                                mv.overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.rgb(15, 23, 42)
+                                mv.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.rgb(30, 41, 59)
+                            } else {
+                                mv.overlayManager.tilesOverlay.loadingBackgroundColor = AndroidColor.rgb(226, 232, 240)
+                                mv.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.rgb(203, 213, 225)
+                            }
+
+                            mv.overlays.clear()
+                            mv.overlays.add(CopyrightOverlay(context))
+
+                            when (event) {
+                                is TimelineEvent.Trip -> {
+                                    val geoPoints = routeGeoPoints(event)
+                                    val lineColor = if (event.isDriving) {
+                                        AndroidColor.rgb(37, 99, 235)
+                                    } else {
+                                        AndroidColor.rgb(13, 148, 136)
+                                    }
+                                    if (geoPoints.size >= 2) {
+                                        val casing = Polyline(mv).apply {
+                                            setPoints(geoPoints)
+                                            outlinePaint.color = AndroidColor.argb(190, 255, 255, 255)
+                                            outlinePaint.strokeWidth = 14f
+                                            outlinePaint.strokeCap = Paint.Cap.ROUND
+                                            outlinePaint.strokeJoin = Paint.Join.ROUND
+                                        }
+                                        val line = Polyline(mv).apply {
+                                            setPoints(geoPoints)
+                                            outlinePaint.color = lineColor
+                                            outlinePaint.strokeWidth = 9f
+                                            outlinePaint.strokeCap = Paint.Cap.ROUND
+                                            outlinePaint.strokeJoin = Paint.Join.ROUND
+                                            if (event.isApproximate) {
+                                                outlinePaint.pathEffect = DashPathEffect(floatArrayOf(22f, 16f), 0f)
+                                            }
+                                        }
+                                        mv.overlays.add(casing)
+                                        mv.overlays.add(line)
+
+                                        mv.overlays.add(
+                                            Marker(mv).apply {
+                                                position = geoPoints.first()
+                                                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                                this.title = "Start"
+                                                icon = createPinDrawable(
+                                                    context.resources,
+                                                    "A",
+                                                    AndroidColor.rgb(22, 163, 74),
+                                                    density
+                                                )
+                                            }
+                                        )
+                                        mv.overlays.add(
+                                            Marker(mv).apply {
+                                                position = geoPoints.last()
+                                                setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                                this.title = "End"
+                                                icon = createPinDrawable(
+                                                    context.resources,
+                                                    "B",
+                                                    AndroidColor.rgb(220, 38, 38),
+                                                    density
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                                is TimelineEvent.Stay -> {
+                                    val center = GeoPoint(event.latitude, event.longitude)
+                                    val radius = matchedPlace?.radiusMeters ?: 85.0
+                                    mv.overlays.add(
+                                        Polygon(mv).apply {
+                                            points = Polygon.pointsAsCircle(center, radius)
+                                            fillPaint.color = AndroidColor.argb(42, 15, 118, 110)
+                                            outlinePaint.color = AndroidColor.rgb(15, 118, 110)
+                                            outlinePaint.strokeWidth = 3f
+                                        }
+                                    )
+                                    mv.overlays.add(
+                                        Marker(mv).apply {
+                                            position = center
+                                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                                            this.title = event.placeName ?: "Stop"
+                                            icon = createPinDrawable(
+                                                context.resources,
+                                                "●",
+                                                AndroidColor.rgb(15, 118, 110),
+                                                density
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                            mv.invalidate()
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    SmallFloatingActionButton(
+                        onClick = fitCamera,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                    ) {
+                        Icon(Icons.Outlined.CenterFocusStrong, contentDescription = "Recenter route")
+                    }
+                }
+
+                // Details section
+                when (event) {
+                    is TimelineEvent.Trip -> {
+                        val fromText = event.fromLabel
+                            ?: resolvedAddresses[ReverseGeocoderCache.gridKey(event.startLatitude, event.startLongitude)]
+                            ?: GeoMath.formatCoordinates(event.startLatitude, event.startLongitude)
+                        val toText = event.toLabel
+                            ?: resolvedAddresses[ReverseGeocoderCache.gridKey(event.endLatitude, event.endLongitude)]
+                            ?: GeoMath.formatCoordinates(event.endLatitude, event.endLongitude)
+                        val distPrefix = if (event.isApproximate) "~" else ""
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(StartPinColor)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(fromText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(EndPinColor)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(toText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                }
+                                if (event.isApproximate) {
+                                    Text(
+                                        "Direct path shown (no intermediate GPS points were recorded between these stops).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    StatCell("Distance", distPrefix + GeoMath.formatDistance(event.distanceMeters, distanceUnit))
+                                    StatCell("Duration", GeoMath.formatDuration(event.durationMillis))
+                                    StatCell("Avg", GeoMath.formatSpeed(event.averageSpeedKmh, distanceUnit))
+                                    StatCell("Max", GeoMath.formatSpeed(event.maxSpeedKmh, distanceUnit))
+                                    StatCell("Points", "${event.pointCount}")
+                                }
+                            }
+                        }
+                    }
+                    is TimelineEvent.Stay -> {
+                        val label = event.placeName
+                            ?: resolvedAddresses[ReverseGeocoderCache.gridKey(event.latitude, event.longitude)]
+                            ?: "Stopped location"
+                        val durationStr = GeoMath.formatDuration(event.durationMillis)
+                        val timeRange = when {
+                            event.isOngoing -> "Since ${timeFmt.format(Date(event.startTimeMillis))}" +
+                                if (event.durationMillis >= 60_000L) " • $durationStr" else ""
+                            event.durationMillis >= 60_000L ->
+                                "${timeFmt.format(Date(event.startTimeMillis))} – ${timeFmt.format(Date(event.endTimeMillis))} • $durationStr"
+                            else -> timeFmt.format(Date(event.startTimeMillis))
+                        }
+
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    if (event.isOngoing) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primaryContainer,
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                "Currently here",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(timeRange, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    GeoMath.formatCoordinates(event.latitude, event.longitude),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Bottom action row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    val targetLat = when (event) {
+                        is TimelineEvent.Trip -> event.endLatitude
+                        is TimelineEvent.Stay -> event.latitude
+                    }
+                    val targetLon = when (event) {
+                        is TimelineEvent.Trip -> event.endLongitude
+                        is TimelineEvent.Stay -> event.longitude
+                    }
+                    val targetLabel = when (event) {
+                        is TimelineEvent.Trip -> event.toLabel ?: "Destination"
+                        is TimelineEvent.Stay -> event.placeName ?: "Stop"
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val encoded = Uri.encode(targetLabel)
+                            val uri = Uri.parse("geo:$targetLat,$targetLon?q=$targetLat,$targetLon($encoded)")
+                            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                                .onFailure {
+                                    Toast.makeText(context, "No maps app installed", Toast.LENGTH_SHORT).show()
+                                }
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.Navigation, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Open in Maps")
+                    }
+
+                    Button(
+                        enabled = !memberId.isNullOrBlank(),
+                        onClick = {
+                            onDismiss()
+                            memberId?.let(onOpenLiveMap)
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.Map, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Live Map")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCell(label: String, value: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(value, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private fun routeGeoPoints(trip: TimelineEvent.Trip): List<GeoPoint> =
+    if (trip.points.size >= 2) {
+        trip.points.map { GeoPoint(it.latitude, it.longitude) }
+    } else {
+        listOf(
+            GeoPoint(trip.startLatitude, trip.startLongitude),
+            GeoPoint(trip.endLatitude, trip.endLongitude)
+        )
+    }
+
+private fun tileSourceForHistory(style: MapStyle): OnlineTileSourceBase = when (style) {
+    MapStyle.OSM_AUTO, MapStyle.OSM_STANDARD, MapStyle.OSM_DARK -> TileSourceFactory.MAPNIK
+    MapStyle.OSM_HUMANITARIAN -> XYTileSource(
+        "OsmHot", 0, 19, 256, ".png",
+        arrayOf("https://a.tile.openstreetmap.fr/hot/", "https://b.tile.openstreetmap.fr/hot/"),
+        "© OpenStreetMap contributors, Tiles: HOT / OSM France"
+    )
+    MapStyle.OPEN_TOPO -> XYTileSource(
+        "OpenTopoMap", 0, 17, 256, ".png",
+        arrayOf("https://a.tile.opentopomap.org/", "https://b.tile.opentopomap.org/"),
+        "© OpenStreetMap contributors, SRTM | Style © OpenTopoMap (CC-BY-SA)"
+    )
+}
+
+private fun createPinDrawable(
+    resources: android.content.res.Resources,
+    label: String,
+    color: Int,
+    density: Float
+): BitmapDrawable {
+    val sizePx = (28f * density).toInt().coerceAtLeast(32)
+    val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val cx = sizePx / 2f
+    val cy = sizePx / 2f
+    val r = sizePx / 2f - 2f * density
+
+    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = AndroidColor.WHITE
+        style = Paint.Style.FILL
+    }
+    val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        style = Paint.Style.FILL
+    }
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = AndroidColor.WHITE
+        textSize = 12f * density
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+    canvas.drawCircle(cx, cy, r + 1.5f * density, borderPaint)
+    canvas.drawCircle(cx, cy, r - 0.5f * density, fillPaint)
+    val bounds = Rect()
+    textPaint.getTextBounds(label, 0, label.length, bounds)
+    canvas.drawText(label, cx, cy + bounds.height() / 2f, textPaint)
+    return BitmapDrawable(resources, bmp)
+}

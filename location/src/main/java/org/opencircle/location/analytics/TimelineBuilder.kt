@@ -211,48 +211,64 @@ object TimelineBuilder {
                         spanPoints.add(nextStay.points.first())
                     }
 
-                    val segments = TrailProcessor.buildSegments(spanPoints)
-                    for ((segIdx, seg) in segments.withIndex()) {
-                        if (seg.points.size < 2) continue
-                        tripIdx++
-                        val startPt = seg.points.first()
-                        val endPt = seg.points.last()
-                        val durationSec = (seg.durationMillis / 1000.0).coerceAtLeast(1.0)
-                        val avgSpeedKmh = GeoMath.metersPerSecondToKmh((seg.totalDistanceMeters / durationSec).toFloat())
-                        val fromLabel = if (segIdx == 0 && attachedPrev) {
-                            prevStay.bestLabel ?: startPt.placeName?.takeIf { it.isNotBlank() }
-                        } else {
-                            startPt.placeName?.takeIf { it.isNotBlank() }
-                        }
-                        val toLabel = if (segIdx == segments.lastIndex && attachedNext) {
-                            nextStay.bestLabel ?: endPt.placeName?.takeIf { it.isNotBlank() }
-                        } else {
-                            endPt.placeName?.takeIf { it.isNotBlank() }
-                        }
-                        events.add(
-                            TimelineEvent.Trip(
-                                id = "trip_${tripIdx}_${seg.startTimeMillis}",
-                                startLatitude = startPt.latitude,
-                                startLongitude = startPt.longitude,
-                                endLatitude = endPt.latitude,
-                                endLongitude = endPt.longitude,
-                                fromLabel = fromLabel,
-                                toLabel = toLabel,
-                                isDriving = seg.isDriving,
-                                distanceMeters = seg.totalDistanceMeters,
-                                averageSpeedKmh = avgSpeedKmh,
-                                maxSpeedKmh = maxOf(seg.maxSpeedKmh, avgSpeedKmh),
-                                startTimeMillis = seg.startTimeMillis,
-                                endTimeMillis = seg.endTimeMillis,
-                                pointCount = seg.points.size
+                        val segCountBefore = events.size
+                        val segments = TrailProcessor.buildSegments(spanPoints)
+                        for ((segIdx, seg) in segments.withIndex()) {
+                            if (seg.points.size < 2) continue
+                            tripIdx++
+                            val startPt = seg.points.first()
+                            val endPt = seg.points.last()
+                            val durationSec = (seg.durationMillis / 1000.0).coerceAtLeast(1.0)
+                            val avgSpeedKmh = GeoMath.metersPerSecondToKmh((seg.totalDistanceMeters / durationSec).toFloat())
+                            val fromLabel = if (segIdx == 0 && attachedPrev) {
+                                prevStay.bestLabel ?: startPt.placeName?.takeIf { it.isNotBlank() }
+                            } else {
+                                startPt.placeName?.takeIf { it.isNotBlank() }
+                            }
+                            val toLabel = if (segIdx == segments.lastIndex && attachedNext) {
+                                nextStay.bestLabel ?: endPt.placeName?.takeIf { it.isNotBlank() }
+                            } else {
+                                endPt.placeName?.takeIf { it.isNotBlank() }
+                            }
+                            events.add(
+                                TimelineEvent.Trip(
+                                    id = "trip_${tripIdx}_${seg.startTimeMillis}",
+                                    startLatitude = startPt.latitude,
+                                    startLongitude = startPt.longitude,
+                                    endLatitude = endPt.latitude,
+                                    endLongitude = endPt.longitude,
+                                    fromLabel = fromLabel,
+                                    toLabel = toLabel,
+                                    isDriving = seg.isDriving,
+                                    distanceMeters = seg.totalDistanceMeters,
+                                    averageSpeedKmh = avgSpeedKmh,
+                                    maxSpeedKmh = maxOf(seg.maxSpeedKmh, avgSpeedKmh),
+                                    startTimeMillis = seg.startTimeMillis,
+                                    endTimeMillis = seg.endTimeMillis,
+                                    pointCount = seg.points.size,
+                                    points = seg.points,
+                                    isApproximate = false
+                                )
                             )
-                        )
-                    }
+                        }
+                        if (events.size == segCountBefore && prevStay != null && nextStay != null) {
+                            synthesizeDirectTrip(prevStay, nextStay, ++tripIdx)?.let { events.add(it) }
+                        }
                 }
             }
         }
 
-        // 4. Handle direct Stay -> Stay transition if someone drove between two stays without intermediate pings
+        // 4. Synthesize direct Stay -> Stay trips when no intermediate moving pings were recorded
+        val directTrips = ArrayList<TimelineEvent.Trip>()
+        for (i in 0 until rawBlocks.lastIndex) {
+            val a = rawBlocks[i]
+            val b = rawBlocks[i + 1]
+            if (a is RawBlock.StayBlock && b is RawBlock.StayBlock) {
+                synthesizeDirectTrip(a.cluster, b.cluster, ++tripIdx)?.let { directTrips.add(it) }
+            }
+        }
+        events.addAll(directTrips)
+
         val chronological = events.sortedBy { it.startTimeMillis }.toMutableList()
         if (chronological.isNotEmpty()) {
             val lastEvent = chronological.last()
@@ -318,5 +334,42 @@ object TimelineBuilder {
         if (dtMs > TrailProcessor.MAX_TIME_GAP_MS) return false
         val dist = GeoMath.haversineDistanceMeters(prev.latitude, prev.longitude, next.latitude, next.longitude)
         return dist <= TrailProcessor.MAX_HOP_DISTANCE_METERS
+    }
+
+    private fun synthesizeDirectTrip(
+        prevStay: MutableCluster,
+        nextStay: MutableCluster,
+        tripNumber: Int
+    ): TimelineEvent.Trip? {
+        val startPt = prevStay.points.last()
+        val endPt = nextStay.points.first()
+        val dist = GeoMath.haversineDistanceMeters(
+            startPt.latitude, startPt.longitude,
+            endPt.latitude, endPt.longitude
+        )
+        val dtMs = (endPt.timestampMillis - startPt.timestampMillis).coerceAtLeast(0L)
+        if (dist < 120.0 || dist > 150_000.0) return null
+        if (dtMs !in 30_000L..(3 * 3600_000L)) return null
+        val speedMps = dist / (dtMs / 1000.0)
+        if (speedMps > TrailProcessor.MAX_REALISTIC_SPEED_MPS) return null
+        val avgKmh = GeoMath.metersPerSecondToKmh(speedMps.toFloat())
+        return TimelineEvent.Trip(
+            id = "trip_${tripNumber}_${startPt.timestampMillis}",
+            startLatitude = startPt.latitude,
+            startLongitude = startPt.longitude,
+            endLatitude = endPt.latitude,
+            endLongitude = endPt.longitude,
+            fromLabel = prevStay.bestLabel ?: startPt.placeName?.takeIf { it.isNotBlank() },
+            toLabel = nextStay.bestLabel ?: endPt.placeName?.takeIf { it.isNotBlank() },
+            isDriving = avgKmh >= 15f || dist >= 1_500.0,
+            distanceMeters = dist,
+            averageSpeedKmh = avgKmh,
+            maxSpeedKmh = avgKmh,
+            startTimeMillis = startPt.timestampMillis,
+            endTimeMillis = endPt.timestampMillis,
+            pointCount = 2,
+            points = listOf(startPt, endPt),
+            isApproximate = true
+        )
     }
 }
