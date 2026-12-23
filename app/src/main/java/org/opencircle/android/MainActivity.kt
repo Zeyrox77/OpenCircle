@@ -276,6 +276,9 @@ private fun OpenCircleRootNav(
                     configuredSeconds = latestPrefs.foregroundSyncIntervalSeconds
                 )
                 delay(waitMs)
+                if (isMapVisible && latestPrefs.smartRealTimeWakeEnabled) {
+                    syncCoordinator.wakeActiveCircleIfDue(minCooldownMs = 90_000L)
+                }
                 syncCoordinator.syncAll(postSystemNotifications = true)
             }
         }
@@ -285,7 +288,7 @@ private fun OpenCircleRootNav(
     LaunchedEffect(currentRoute) {
         if (currentRoute == Routes.MAP || currentRoute?.startsWith("map") == true) {
             if (latestPrefs.smartRealTimeWakeEnabled) {
-                syncCoordinator.wakeActiveCircleIfDue()
+                syncCoordinator.wakeActiveCircleIfDue(minCooldownMs = 90_000L)
             }
             syncCoordinator.syncIfStale(maxAgeMillis = 5_000L)
         }

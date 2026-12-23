@@ -386,7 +386,8 @@ class CircleSyncCoordinator @Inject constructor(
                 if (!provider.isSimulated) {
                     delay(2_500L)
                 }
-                syncAll(postSystemNotifications = false)
+                // Deliver Place/Battery/Speed alerts promptly during background sharing cycles
+                syncAll(postSystemNotifications = true)
 
                 val prefs = preferencesRepository.current()
                 val targetId = if (provider.isSimulated) "demo-m-alex" else userId

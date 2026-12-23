@@ -1,5 +1,6 @@
 package org.opencircle.members
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -9,6 +10,7 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.background
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -96,6 +99,7 @@ import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.tileprovider.tilesource.XYTileSource
 import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
+import org.osmdroid.views.CustomZoomButtonsController
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.CopyrightOverlay
 import org.osmdroid.views.overlay.Marker
@@ -307,7 +311,7 @@ fun TripRouteMiniPreview(
                         val url = miniPreviewTileUrl(mapStyle, tile)
                         val req = ImageRequest.Builder(context)
                             .data(url)
-                            .addHeader("User-Agent", "OpenCircle-Android/0.1.7 (+https://opencircle.org)")
+                            .addHeader("User-Agent", "OpenCircle-Android/0.1.8 (+https://opencircle.org)")
                             .allowHardware(false)
                             .build()
                         val bmp = runCatching {
@@ -434,6 +438,23 @@ fun TripRouteMiniPreview(
     }
 }
 
+@SuppressLint("ClickableViewAccessibility")
+private fun createInteractiveHistoryMapView(context: android.content.Context): MapView =
+    MapView(context).apply {
+        setMultiTouchControls(true)
+        zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
+        controller.setZoom(14.5)
+        setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
+                    v.parent?.requestDisallowInterceptTouchEvent(true)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                    v.parent?.requestDisallowInterceptTouchEvent(false)
+            }
+            false
+        }
+    }
+
 /**
  * Interactive osmdroid detail dialog shown when tapping any Stay or Trip in Location History.
  */
@@ -464,12 +485,7 @@ fun HistoryEventDetailDialog(
     val dateTimeFmt = remember { SimpleDateFormat("EEE, MMM d", Locale.getDefault()) }
     val timeFmt = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
 
-    val mapView = remember {
-        MapView(context).apply {
-            setMultiTouchControls(true)
-            controller.setZoom(14.5)
-        }
-    }
+    val mapView = remember { createInteractiveHistoryMapView(context) }
 
     val fitCamera: () -> Unit = {
         mapView.post {
@@ -554,7 +570,6 @@ fun HistoryEventDetailDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -594,11 +609,11 @@ fun HistoryEventDetailDialog(
                     }
                 }
 
-                // Interactive osmdroid map
+                // Interactive osmdroid map (outside any scroll container for smooth 1-finger pan)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(300.dp)
+                        .height(290.dp)
                         .clip(RoundedCornerShape(14.dp))
                 ) {
                     AndroidView(
@@ -720,7 +735,14 @@ fun HistoryEventDetailDialog(
                     }
                 }
 
-                // Details section
+                // Scrollable Details section (keeps MapView touch handling unobstructed)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 when (event) {
                     is TimelineEvent.Trip -> {
                         val fromText = event.fromLabel
@@ -878,6 +900,7 @@ fun HistoryEventDetailDialog(
                         Spacer(Modifier.width(6.dp))
                         Text("Live Map")
                     }
+                }
                 }
             }
         }

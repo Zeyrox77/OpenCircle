@@ -25,16 +25,54 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests and assemble APK
+      - name: Check persistent release signing secrets
+        id: signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/opencircle-release.jks"
+            echo "Using persistent release signing key."
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "No release signing secrets configured; falling back to debug-signed APK."
+          fi
+
+      - name: Run unit tests and assemble signed release APK
+        if: steps.signing.outputs.enabled == 'true'
+        env:
+          OPENCIRCLE_KEYSTORE_PATH: ${{ runner.temp }}/opencircle-release.jks
+          OPENCIRCLE_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          OPENCIRCLE_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          OPENCIRCLE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Run unit tests and assemble debug APK (fallback)
+        if: steps.signing.outputs.enabled != 'true'
         run: ./gradlew testDebugUnitTest assembleDebug --no-daemon
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/opencircle-release.jks"
 
       - name: Prepare APK, checksum, and release notes
         env:
           TAG: ${{ github.ref_name }}
+          SIGNED_RELEASE: ${{ steps.signing.outputs.enabled }}
         run: |
           mkdir -p dist
           APK_NAME="OpenCircle-${TAG}.apk"
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+          if [ "$SIGNED_RELEASE" = "true" ]; then
+            cp app/build/outputs/apk/release/app-release.apk "dist/${APK_NAME}"
+            SIGN_NOTE="Signed release build (R8 minified & shrunk) — supports seamless in-place updates."
+          else
+            cp app/build/outputs/apk/debug/app-debug.apk "dist/${APK_NAME}"
+            SIGN_NOTE="Debug-signed build (ephemeral CI keystore). Configure \`KEYSTORE_BASE64\`, \`KEYSTORE_PASSWORD\`, \`KEY_ALIAS\`, and \`KEY_PASSWORD\` repository secrets for seamless in-place updates."
+          fi
           (cd dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
           CHECKSUM=$(cut -d' ' -f1 "dist/${APK_NAME}.sha256")
           cat <<EOF > dist/release_notes.md
@@ -44,16 +82,16 @@ jobs:
 
           ### Highlights
           - **In-App Sign-In**: Embedded official \`life360.com\` WebView login that captures your own session token, wipes WebView cookies/storage, and encrypts the token in Android Keystore (\`AES/GCM/NoPadding\`).
-          - **Two-Way Live Location Sharing & Diagnostics**: Opt-in foreground service (\`LocationSharingService\`) with GPS/Mock-Location priority, device registration (\`/v3/users/devices\` + \`/v3/users/lpse\`), dedicated \`https://location.life360.com/v4/locations\` multi-step commit (\`fore\` -> \`srt\` -> \`push\`), best-effort GPI2 device-state ingestion (\`gpi2.life360.com/v1/ingest\`), server-reported \`issues\` badges, honest round-trip position confirmation (\`CONFIRMED\` vs. stale/mismatch), and a copyable **Location Sync Diagnostics** dialog.
-          - **Real Profile Pictures Everywhere**: HTTPS-normalized avatars loaded via Coil with status rings and initials fallback across Dashboard, Members, Member Detail, Map peek card, and circular map markers.
-          - **Keyless OpenStreetMap Maps**: Switchable **OpenStreetMap**, **OpenStreetMap Dark**, **Humanitarian**, and **OpenTopoMap** tiles with copyright attribution, geofence overlays, 48-hour history trails, auto-centering, and anti-overlap marker spacing.
-          - **Multi-Circle Reliability**: Room v2 composite primary keys \`(circleId, id)\` and atomic transactions prevent members in multiple circles from disappearing during sync.
-          - **Local Freedom & Privacy**: Unlimited local Places & Haversine geofencing (25 m exit hysteresis), local location history with GPX/JSON export, Home Screen widget, pull-to-refresh, foreground auto-refresh, and offline **Demo Mode** — zero ads, zero trackers, zero hardcoded secrets.
+          - **Two-Way Live Location Sharing & Adaptive Battery Saver**: Opt-in foreground service (\`LocationSharingService\`) with GPS/Mock priority, hardware motion wake (\`TYPE_SIGNIFICANT_MOTION\`, optional \`TYPE_STEP_DETECTOR\`), Wi-Fi wake, multi-step \`PUT /v4/locations\` + GPI2 CloudEvents ingest, background alerts, and copyable diagnostics.
+          - **Interactive History Timeline & Real OSM Route Previews**: Day-grouped Stays & Trips with best-effort server history sync, cached reverse geocoding, real OpenStreetMap tile-mosaic route previews in the timeline, and smooth single-finger interactive route maps on tap.
+          - **GitHub Release Auto-Updater**: Automatically checks GitHub Releases (toggleable), downloads APKs with live progress, verifies SHA-256 checksums, and installs via scoped \`FileProvider\`.
+          - **Keyless OpenStreetMap Maps**: Clean pinch-to-zoom OpenStreetMap, Dark, Humanitarian, and OpenTopoMap tiles with geofence overlays, segmented Driving/Walk trails, and real profile avatars.
+          - **Build Type**: ${SIGN_NOTE}
 
           ### Requirements & Installation
           1. Download \`${APK_NAME}\` below (Android **10 / API 29** or newer).
           2. Allow installation from your browser or file manager if prompted, then install the APK.
-          3. For live background location sharing, tap **Share My Location** and complete the guided **Allow all the time** and **Unrestricted battery** setup steps.
+          3. Grant location, motion sensor, and notification permissions, then set Battery to **Unrestricted** for reliable background tracking.
 
           ### Verification
           - **File:** \`${APK_NAME}\`

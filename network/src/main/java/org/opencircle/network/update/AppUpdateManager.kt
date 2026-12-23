@@ -293,7 +293,7 @@ class AppUpdateManager @Inject constructor(
         const val RELEASES_PAGE_URL = "https://github.com/$REPO_OWNER/$REPO_NAME/releases"
         const val AUTO_CHECK_COOLDOWN_MS = 4 * 3600_000L
         private const val UPDATES_FOLDER_NAME = "updates"
-        private const val FALLBACK_VERSION = "0.1.7"
+        private const val FALLBACK_VERSION = "0.1.8"
         private val SHA256_REGEX = Regex("[0-9a-fA-F]{64}")
 
         internal fun isTrustedGitHubHttpsUrl(rawUrl: String): Boolean {
