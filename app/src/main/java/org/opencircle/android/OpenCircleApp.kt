@@ -47,7 +47,7 @@ class OpenCircleApp : Application(), Configuration.Provider, ImageLoaderFactory 
         val imageHttpClient = OkHttpClient.Builder()
             .addInterceptor { chain ->
                 val req = chain.request().newBuilder()
-                    .header("User-Agent", "OpenCircle-Android/0.1.8 (+https://opencircle.org)")
+                    .header("User-Agent", "OpenCircle-Android/0.1.9 (+https://opencircle.org)")
                     .build()
                 chain.proceed(req)
             }
@@ -76,7 +76,7 @@ class OpenCircleApp : Application(), Configuration.Provider, ImageLoaderFactory 
         super.onCreate()
         val osmConfig = OsmConfiguration.getInstance()
         osmConfig.load(this, getSharedPreferences("osmdroid", MODE_PRIVATE))
-        osmConfig.userAgentValue = "OpenCircle-Android/0.1.8 ($packageName)"
+        osmConfig.userAgentValue = "OpenCircle-Android/0.1.9 ($packageName)"
         osmConfig.osmdroidTileCache = cacheDir.resolve("osmdroid")
         NotificationChannels.ensureCreated(this)
 

@@ -311,7 +311,7 @@ fun TripRouteMiniPreview(
                         val url = miniPreviewTileUrl(mapStyle, tile)
                         val req = ImageRequest.Builder(context)
                             .data(url)
-                            .addHeader("User-Agent", "OpenCircle-Android/0.1.8 (+https://opencircle.org)")
+                            .addHeader("User-Agent", "OpenCircle-Android/0.1.9 (+https://opencircle.org)")
                             .allowHardware(false)
                             .build()
                         val bmp = runCatching {
