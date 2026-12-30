@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CenterFocusStrong
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Groups
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.MyLocation
 import androidx.compose.material.icons.outlined.Navigation
@@ -91,6 +92,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -251,7 +253,9 @@ class MapViewModel @Inject constructor(
             shareOwnLocation = prefs.shareOwnLocation,
             foregroundSyncSeconds = prefs.foregroundSyncIntervalSeconds
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MapUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MapUiState())
 
     fun selectCircle(circleId: String) {
         viewModelScope.launch { preferencesRepository.setActiveCircleId(circleId) }
@@ -265,7 +269,7 @@ class MapViewModel @Inject constructor(
         viewModelScope.launch { preferencesRepository.setMapStyle(style) }
     }
     fun syncNow() {
-        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = false) }
+        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = false, forceFullRefresh = true) }
     }
     suspend fun pingMember(circleId: String, memberId: String): String {
         return when (val res = syncCoordinator.requestMemberLocationUpdate(circleId, memberId)) {
@@ -289,10 +293,25 @@ private fun tileSourceFor(style: MapStyle): OnlineTileSourceBase = when (style) 
     )
 }
 
+private data class MarkerIconKey(
+    val memberId: String,
+    val avatarUrl: String?,
+    val avatarBitmapId: Int,
+    val selected: Boolean,
+    val initials: String,
+    val colorInt: Int,
+    val isDriving: Boolean,
+    val isCharging: Boolean,
+    val isLowBattery: Boolean
+)
+
 @Composable
 fun MapScreen(
     focusMemberId: String? = null,
+    focusLat: Double? = null,
+    focusLon: Double? = null,
     onOpenMemberDetail: (String) -> Unit,
+    onOpenHistory: (String) -> Unit = {},
     viewModel: MapViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -344,13 +363,28 @@ fun MapScreen(
     val mapView = remember {
         MapView(context).apply {
             setMultiTouchControls(true)
+            isTilesScaledToDpi = true
             zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
             controller.setZoom(13.0)
         }
     }
+    val copyrightOverlay = remember(context) { CopyrightOverlay(context) }
+    val markerIconCache = remember { mutableMapOf<MarkerIconKey, BitmapDrawable>() }
+    val lastOverlaySignature = remember { arrayOf<Any?>(null) }
 
-    // Auto-center on real members or focusMemberId whenever circle changes or first fix arrives
-    LaunchedEffect(state.activeCircleId, state.members, focusMemberId) {
+    // Auto-center on focusLat/focusLon, focusMemberId, or active circle members
+    LaunchedEffect(state.activeCircleId, state.members, focusMemberId, focusLat, focusLon) {
+        if (focusLat != null && focusLon != null && focusLat in -90.0..90.0 && focusLon in -180.0..180.0) {
+            val placeKey = "place:$focusLat,$focusLon"
+            if (autoCenteredCircleKey != placeKey) {
+                autoCenteredCircleKey = placeKey
+                mapView.post {
+                    mapView.controller.animateTo(GeoPoint(focusLat, focusLon), 16.0, 450L)
+                }
+            }
+            return@LaunchedEffect
+        }
+
         val pts = state.members.mapNotNull { it.location }.map { GeoPoint(it.latitude, it.longitude) }
         if (pts.isEmpty()) return@LaunchedEffect
 
@@ -416,8 +450,22 @@ fun MapScreen(
                     mv.overlayManager.tilesOverlay.loadingLineColor = AndroidColor.rgb(203, 213, 225)
                 }
 
+                val overlaySignature = listOf(
+                    state.showGeofences,
+                    state.showTrail,
+                    state.places,
+                    state.trailSegments,
+                    state.members,
+                    state.selectedMember?.id,
+                    avatarSnapshot.keys
+                )
+                if (lastOverlaySignature[0] == overlaySignature) {
+                    return@AndroidView
+                }
+                lastOverlaySignature[0] = overlaySignature
+
                 mv.overlays.clear()
-                mv.overlays.add(CopyrightOverlay(context))
+                mv.overlays.add(copyrightOverlay)
 
                 // 1. Place geofence circles
                 if (state.showGeofences) {
@@ -460,7 +508,7 @@ fun MapScreen(
                     }
                 }
 
-                // 3. Member markers with real profile photos + anti-overlap spread
+                // 3. Member markers with cached profile photos, status rings & anti-overlap spread
                 val density = context.resources.displayMetrics.density
                 val positioned = spreadOverlappingMembers(state.members)
                 positioned.forEach { (member, point) ->
@@ -468,19 +516,40 @@ fun MapScreen(
                     val colorInt = runCatching { AndroidColor.parseColor(member.avatarColorHex) }
                         .getOrDefault(AndroidColor.rgb(15, 118, 110))
                     val bmp = member.avatarUrl?.let { avatarSnapshot[it] }
+                    val isDriving = loc.isDriving
+                    val isCharging = member.isCharging
+                    val isLowBattery = (member.batteryPercent ?: 100) <= 20 && !isCharging
+                    val isSelected = member.id == state.selectedMember?.id
+                    val iconKey = MarkerIconKey(
+                        memberId = member.id,
+                        avatarUrl = member.avatarUrl,
+                        avatarBitmapId = bmp?.let(System::identityHashCode) ?: 0,
+                        selected = isSelected,
+                        initials = member.initials,
+                        colorInt = colorInt,
+                        isDriving = isDriving,
+                        isCharging = isCharging,
+                        isLowBattery = isLowBattery
+                    )
+                    val iconDrawable = markerIconCache.getOrPut(iconKey) {
+                        createAvatarMarkerDrawable(
+                            resources = context.resources,
+                            initials = member.initials,
+                            color = colorInt,
+                            selected = isSelected,
+                            isDriving = isDriving,
+                            isCharging = isCharging,
+                            isLowBattery = isLowBattery,
+                            avatarBitmap = bmp,
+                            density = density
+                        )
+                    }
                     val marker = Marker(mv).apply {
                         position = point
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                         title = member.displayName
                         snippet = loc.placeName ?: loc.addressLine ?: ""
-                        icon = createAvatarMarkerDrawable(
-                            resources = context.resources,
-                            initials = member.initials,
-                            color = colorInt,
-                            selected = member.id == state.selectedMember?.id,
-                            avatarBitmap = bmp,
-                            density = density
-                        )
+                        icon = iconDrawable
                         setOnMarkerClickListener { _, _ ->
                             viewModel.selectMember(member.id)
                             mv.controller.animateTo(point)
@@ -734,6 +803,9 @@ fun MapScreen(
                                     )
                                 }
                             }
+                            IconButton(onClick = { onOpenHistory(member.id) }) {
+                                Icon(Icons.Outlined.History, contentDescription = "History")
+                            }
                             IconButton(onClick = { viewModel.selectMember(null) }) {
                                 Icon(Icons.Outlined.Close, contentDescription = "Close")
                             }
@@ -827,22 +899,30 @@ private fun createAvatarMarkerDrawable(
     initials: String,
     color: Int,
     selected: Boolean,
+    isDriving: Boolean,
+    isCharging: Boolean,
+    isLowBattery: Boolean,
     avatarBitmap: Bitmap?,
     density: Float
 ): BitmapDrawable {
-    val sizePx = ((if (selected) 52 else 44) * density).toInt()
+    val sizePx = ((if (selected) 54 else 46) * density).toInt()
     val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bitmap)
     val cx = sizePx / 2f
     val cy = sizePx / 2f
-    val outerRadius = (sizePx / 2f) - 1.5f * density
-    val borderWidth = (if (selected) 3.5f else 2.5f) * density
+    val outerRadius = (sizePx / 2f) - 2f * density
+    val borderWidth = (if (selected) 3.5f else 2.8f) * density
     val innerRadius = outerRadius - borderWidth
 
-    // Outer white/highlight ring
-    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        this.color = if (selected) AndroidColor.BLACK else AndroidColor.WHITE
+    // Outer status/selection ring (Life360-style live state cue)
+    val ringColor = when {
+        selected -> AndroidColor.BLACK
+        isDriving -> AndroidColor.rgb(37, 99, 235)
+        isCharging -> AndroidColor.rgb(5, 150, 105)
+        isLowBattery -> AndroidColor.rgb(220, 38, 38)
+        else -> AndroidColor.WHITE
     }
+    val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = ringColor }
     canvas.drawCircle(cx, cy, outerRadius, borderPaint)
 
     // Accent halo behind image
@@ -876,6 +956,28 @@ private fun createAvatarMarkerDrawable(
         }
         val textY = cy - ((textPaint.descent() + textPaint.ascent()) / 2f)
         canvas.drawText(initials.take(2), cx, textY, textPaint)
+    }
+
+    // Small bottom-right status badge for driving or low battery
+    val badgeColor = when {
+        isDriving -> AndroidColor.rgb(37, 99, 235)
+        isLowBattery -> AndroidColor.rgb(220, 38, 38)
+        else -> null
+    }
+    if (badgeColor != null) {
+        val bx = sizePx - 9f * density
+        val by = sizePx - 9f * density
+        val br = 6.5f * density
+        canvas.drawCircle(bx, by, br + 1.2f * density, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = AndroidColor.WHITE })
+        canvas.drawCircle(bx, by, br, Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = badgeColor })
+        val symbol = if (isDriving) "▶" else "!"
+        val symPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = AndroidColor.WHITE
+            textSize = 7.5f * density
+            textAlign = Paint.Align.CENTER
+            isFakeBoldText = true
+        }
+        canvas.drawText(symbol, bx, by - ((symPaint.descent() + symPaint.ascent()) / 2f), symPaint)
     }
 
     return BitmapDrawable(resources, bitmap)

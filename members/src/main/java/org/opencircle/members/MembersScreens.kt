@@ -89,6 +89,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -116,10 +117,12 @@ import org.opencircle.storage.db.LocationHistoryDao
 import org.opencircle.storage.db.MemberDao
 import org.opencircle.storage.db.PlaceDao
 import org.opencircle.storage.db.toDomain
+import org.opencircle.storage.db.toEntity
 import org.opencircle.storage.prefs.UserPreferencesRepository
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import javax.inject.Inject
 
 data class MembersUiState(
@@ -177,7 +180,9 @@ class MembersViewModel @Inject constructor(
             sort = s,
             distanceUnit = prefs.distanceUnit
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MembersUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MembersUiState())
 
     fun updateQuery(q: String) { queryFlow.value = q }
     fun selectFilter(f: MemberFilter) { filterFlow.value = f }
@@ -435,7 +440,9 @@ class MemberDetailViewModel @Inject constructor(
             summary = if (domainMember != null) LocationAnalyticsCalculator.summarize(memberId, points) else null,
             distanceUnit = prefs.distanceUnit
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MemberDetailUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MemberDetailUiState())
 
     suspend fun requestUpdate(): String {
         val m = uiState.value.member ?: return "Member not loaded."
@@ -662,7 +669,7 @@ data class HistoryUiState(
 class LocationHistoryViewModel @Inject constructor(
     savedStateHandle: SavedStateHandle,
     memberDao: MemberDao,
-    placeDao: PlaceDao,
+    private val placeDao: PlaceDao,
     private val historyDao: LocationHistoryDao,
     private val syncCoordinator: CircleSyncCoordinator,
     private val reverseGeocoderCache: ReverseGeocoderCache,
@@ -740,7 +747,9 @@ class LocationHistoryViewModel @Inject constructor(
             themeMode = prefs.themeMode,
             places = memberPlaces
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HistoryUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), HistoryUiState())
 
     fun selectMember(memberId: String) {
         selectedMemberId.value = memberId
@@ -834,6 +843,27 @@ class LocationHistoryViewModel @Inject constructor(
         val id = selectedMemberId.value.ifBlank { return }
         viewModelScope.launch { historyDao.deleteForMember(id) }
     }
+
+    fun saveStayAsLocalPlace(name: String, latitude: Double, longitude: Double) {
+        val circleId = uiState.value.selectedMember?.circleId?.takeIf { it.isNotBlank() } ?: return
+        val cleanName = name.trim().ifBlank { "Saved Stop" }
+        viewModelScope.launch {
+            placeDao.upsert(
+                Place(
+                    id = "local-${UUID.randomUUID()}",
+                    circleId = circleId,
+                    name = cleanName,
+                    latitude = latitude,
+                    longitude = longitude,
+                    radiusMeters = 150.0,
+                    address = GeoMath.formatCoordinates(latitude, longitude),
+                    isLocalOnly = true,
+                    notifyOnArrival = true,
+                    notifyOnDeparture = true
+                ).toEntity()
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -848,6 +878,7 @@ fun LocationHistoryScreen(
     val dateFormat = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
     val timeOnlyFormat = remember { SimpleDateFormat("HH:mm", Locale.getDefault()) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var showExportMenu by remember { mutableStateOf(false) }
     var selectedEvent by remember { mutableStateOf<TimelineEvent?>(null) }
 
     LaunchedEffect(state.selectedMember?.id, state.selectedMember?.circleId, state.range) {
@@ -876,20 +907,43 @@ fun LocationHistoryScreen(
                     ) {
                         Icon(Icons.Outlined.DeleteOutline, contentDescription = "Clear member history")
                     }
-                    IconButton(
-                        enabled = state.points.isNotEmpty() && state.selectedMember != null,
-                        onClick = {
-                            val name = state.selectedMember?.displayName ?: "Member"
-                            val gpx = HistoryExporter.toGpx(name, TrailProcessor.cleanPoints(state.points))
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/gpx+xml"
-                                putExtra(Intent.EXTRA_SUBJECT, "$name - OpenCircle GPX")
-                                putExtra(Intent.EXTRA_TEXT, gpx)
-                            }
-                            context.startActivity(Intent.createChooser(intent, "Export GPX"))
+                    Box {
+                        IconButton(
+                            enabled = state.points.isNotEmpty() && state.selectedMember != null,
+                            onClick = { showExportMenu = true }
+                        ) {
+                            Icon(Icons.Outlined.Download, contentDescription = "Export history")
                         }
-                    ) {
-                        Icon(Icons.Outlined.Download, contentDescription = "Export GPX")
+                        DropdownMenu(expanded = showExportMenu, onDismissRequest = { showExportMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Export GPX (Tracks)") },
+                                onClick = {
+                                    showExportMenu = false
+                                    val name = state.selectedMember?.displayName ?: "Member"
+                                    val gpx = HistoryExporter.toGpx(name, TrailProcessor.cleanPoints(state.points))
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/gpx+xml"
+                                        putExtra(Intent.EXTRA_SUBJECT, "$name - OpenCircle GPX")
+                                        putExtra(Intent.EXTRA_TEXT, gpx)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Export GPX"))
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Export JSON (Full Data)") },
+                                onClick = {
+                                    showExportMenu = false
+                                    val name = state.selectedMember?.displayName ?: "Member"
+                                    val jsonText = HistoryExporter.toJson(name, TrailProcessor.cleanPoints(state.points))
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/json"
+                                        putExtra(Intent.EXTRA_SUBJECT, "$name - OpenCircle History JSON")
+                                        putExtra(Intent.EXTRA_TEXT, jsonText)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Export JSON"))
+                                }
+                            )
+                        }
                     }
                 }
             )
@@ -1146,7 +1200,8 @@ fun LocationHistoryScreen(
             themeMode = state.themeMode,
             distanceUnit = state.distanceUnit,
             onDismiss = { selectedEvent = null },
-            onOpenLiveMap = onOpenMap
+            onOpenLiveMap = onOpenMap,
+            onSaveAsLocalPlace = viewModel::saveStayAsLocalPlace
         )
     }
 

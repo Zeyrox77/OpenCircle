@@ -16,10 +16,8 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Science
-import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -46,48 +44,6 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import org.opencircle.core.model.ProviderMode
-
-@Composable
-fun PrivacyConsentDialog(
-    onAcceptDemo: () -> Unit,
-    onAcceptAndConfigure: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = {},
-        icon = { Icon(Icons.Outlined.Shield, contentDescription = null) },
-        title = { Text("Welcome to OpenCircle") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "OpenCircle is an independent, open-source Android client with zero ads, zero trackers, and strict local privacy.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-                Text(
-                    "• Credentials are encrypted using Android Keystore (AES-256-GCM).\n" +
-                        "• Location history and custom places are stored solely on your device.\n" +
-                        "• Life360 has no official public API. Demo Mode runs locally with simulated data so you can explore every feature immediately.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    "Only connect accounts and location data you are explicitly authorized to access.",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = onAcceptDemo) {
-                Text("Start in Demo Mode")
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onAcceptAndConfigure) {
-                Text("Configure Provider")
-            }
-        }
-    )
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

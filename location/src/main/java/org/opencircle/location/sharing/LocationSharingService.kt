@@ -92,15 +92,11 @@ class LocationSharingService : Service(), LocationListener {
 
         try {
             val notification = buildNotification("Sharing your live location")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            )
             isRunning.set(true)
         } catch (e: SecurityException) {
             isRunning.set(false)

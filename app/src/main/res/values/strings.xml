@@ -1,4 +1,5 @@
 <resources>
     <string name="app_name">OpenCircle</string>
     <string name="widget_name">OpenCircle Status</string>
+    <string name="widget_default_subtitle">Tap to open live map</string>
 </resources>

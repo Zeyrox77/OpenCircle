@@ -62,6 +62,12 @@ interface Life360ApiService {
         @Path("circleId") circleId: String
     ): Response<PlacesResponseDto>
 
+    @GET("v3/circles/{circleId}/allplaces")
+    suspend fun getCircleAllPlaces(
+        @Header("Authorization") authorization: String,
+        @Path("circleId") circleId: String
+    ): Response<PlacesResponseDto>
+
     @GET("v3/circles/{circleId}/members/{memberId}/history")
     suspend fun getMemberHistory(
         @Header("Authorization") authorization: String,

@@ -311,7 +311,7 @@ fun TripRouteMiniPreview(
                         val url = miniPreviewTileUrl(mapStyle, tile)
                         val req = ImageRequest.Builder(context)
                             .data(url)
-                            .addHeader("User-Agent", "OpenCircle-Android/0.1.9 (+https://opencircle.org)")
+                            .addHeader("User-Agent", "OpenCircle-Android/0.2.0 (+https://opencircle.org)")
                             .allowHardware(false)
                             .build()
                         val bmp = runCatching {
@@ -442,6 +442,7 @@ fun TripRouteMiniPreview(
 private fun createInteractiveHistoryMapView(context: android.content.Context): MapView =
     MapView(context).apply {
         setMultiTouchControls(true)
+        isTilesScaledToDpi = true
         zoomController.setVisibility(CustomZoomButtonsController.Visibility.NEVER)
         controller.setZoom(14.5)
         setOnTouchListener { v, ev ->
@@ -469,7 +470,8 @@ fun HistoryEventDetailDialog(
     themeMode: ThemeMode,
     distanceUnit: DistanceUnit,
     onDismiss: () -> Unit,
-    onOpenLiveMap: (String) -> Unit
+    onOpenLiveMap: (String) -> Unit,
+    onSaveAsLocalPlace: ((name: String, lat: Double, lon: Double) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -899,6 +901,23 @@ fun HistoryEventDetailDialog(
                         Icon(Icons.Outlined.Map, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Live Map")
+                    }
+                }
+                if (event is TimelineEvent.Stay && matchedPlace == null && onSaveAsLocalPlace != null) {
+                    val suggestedName = event.placeName?.takeIf { it.isNotBlank() }
+                        ?: resolvedAddresses[ReverseGeocoderCache.gridKey(event.latitude, event.longitude)]
+                        ?: "Saved Stop"
+                    OutlinedButton(
+                        onClick = {
+                            onSaveAsLocalPlace(suggestedName, event.latitude, event.longitude)
+                            Toast.makeText(context, "Saved \"$suggestedName\" as local place", Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Outlined.Place, null, Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Save as Local Place")
                     }
                 }
                 }

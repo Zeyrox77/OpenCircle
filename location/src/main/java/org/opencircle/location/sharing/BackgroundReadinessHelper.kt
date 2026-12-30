@@ -32,13 +32,9 @@ object BackgroundReadinessHelper {
         ) == PackageManager.PERMISSION_GRANTED
         val hasForeground = fine || coarse
 
-        val hasBackground = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ContextCompat.checkSelfPermission(
-                context, Manifest.permission.ACCESS_BACKGROUND_LOCATION
-            ) == PackageManager.PERMISSION_GRANTED
-        } else {
-            hasForeground
-        }
+        val hasBackground = ContextCompat.checkSelfPermission(
+            context, Manifest.permission.ACCESS_BACKGROUND_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
 
         val hasNotifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             ContextCompat.checkSelfPermission(
@@ -122,22 +118,6 @@ object BackgroundReadinessHelper {
             if (!initial.isBatteryUnrestricted && current.isBatteryUnrestricted) {
                 break
             }
-        }
-    }
-
-    fun openBatteryOptimizationSettings(context: Context) {
-        val directIntent = Intent(
-            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-            Uri.parse("package:${context.packageName}")
-        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-        val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-
-        val started = runCatching { context.startActivity(directIntent) }.isSuccess ||
-            runCatching { context.startActivity(listIntent) }.isSuccess
-        if (!started) {
-            openAppSettings(context)
         }
     }
 

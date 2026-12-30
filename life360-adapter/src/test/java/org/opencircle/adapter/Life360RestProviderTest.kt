@@ -414,7 +414,7 @@ class Life360RestProviderTest {
         )
         val ceSource = gpi.getHeader("ce-source").orEmpty()
         assertTrue("Expected ce-source starting with /ANDROID/15/, got: $ceSource", ceSource.startsWith("/ANDROID/15/"))
-        assertTrue("Expected ce-source ending with /0.1.9, got: $ceSource", ceSource.endsWith("/0.1.9"))
+        assertTrue("Expected ce-source ending with /0.2.0, got: $ceSource", ceSource.endsWith("/0.2.0"))
         assertEquals("application/json", gpi.getHeader("Content-Type"))
 
         val gpiJson = Json.parseToJsonElement(gpi.body.readUtf8()).jsonObject
@@ -681,5 +681,34 @@ class Life360RestProviderTest {
         val req = server.takeRequest()
         assertEquals("/v3/circles/circle-1/members/mem-1/history?time=1699999000", req.path)
         assertEquals("Bearer test-bearer-token", req.getHeader("Authorization"))
+    }
+
+    @Test
+    fun getPlaces_fallsBackToAllPlacesOn404OrEmpty() = runTest {
+        // Case 1: 404 on /places -> falls back to /allplaces
+        server.enqueue(MockResponse().setResponseCode(404))
+        server.enqueue(
+            MockResponse().setBody(
+                """{"places":[{"id":"p1","name":"Home","latitude":"48.1351","longitude":"11.5820","radius":"150"}]}"""
+            )
+        )
+        val res404 = provider.getPlaces("c1") as AppResult.Success
+        assertEquals(1, res404.data.size)
+        assertEquals("Home", res404.data.single().name)
+        assertEquals("/v3/circles/c1/places", server.takeRequest().path)
+        assertEquals("/v3/circles/c1/allplaces", server.takeRequest().path)
+
+        // Case 2: empty list on /places -> falls back to /allplaces
+        server.enqueue(MockResponse().setBody("""{"places":[]}"""))
+        server.enqueue(
+            MockResponse().setBody(
+                """{"places":[{"id":"p2","name":"Office","latitude":"48.1500","longitude":"11.5700","radius":"120"}]}"""
+            )
+        )
+        val resEmpty = provider.getPlaces("c1") as AppResult.Success
+        assertEquals(1, resEmpty.data.size)
+        assertEquals("Office", resEmpty.data.single().name)
+        assertEquals("/v3/circles/c1/places", server.takeRequest().path)
+        assertEquals("/v3/circles/c1/allplaces", server.takeRequest().path)
     }
 }

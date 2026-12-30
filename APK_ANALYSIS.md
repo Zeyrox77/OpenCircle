@@ -44,7 +44,7 @@ Life360 requests **51 permissions**, including:
 - Hardware & intrusive/commercial permissions: `CAMERA`, `RECORD_AUDIO`, `READ_CONTACTS`, `CALL_PHONE`, `READ_USER_DICTIONARY`, `NFC`, `BLUETOOTH_SCAN`/`ADVERTISE`/`CONNECT`, `DETECT_SCREEN_CAPTURE`, `DETECT_SCREEN_RECORDING`, `com.android.vending.BILLING`.
 - Advertising/tracking permissions: `AD_ID`, `ACCESS_ADSERVICES_AD_ID`, `ACCESS_ADSERVICES_ATTRIBUTION`, `ACCESS_ADSERVICES_TOPICS`, `com.amazon.privacypass.ATTEST`.
 
-By contrast, **OpenCircle** requests only **5 permissions**: `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `ACCESS_COARSE_LOCATION`, `ACCESS_FINE_LOCATION`.
+By contrast, **OpenCircle** requests only **12 transparent permissions**: `INTERNET`, `ACCESS_NETWORK_STATE`, `POST_NOTIFICATIONS`, `ACCESS_COARSE_LOCATION`, `ACCESS_FINE_LOCATION`, `ACCESS_BACKGROUND_LOCATION`, `ACTIVITY_RECOGNITION`, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_LOCATION`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`, `RECEIVE_BOOT_COMPLETED`, and `REQUEST_INSTALL_PACKAGES` (for verified GitHub Release updates). Zero advertising IDs, contacts, microphone, camera, billing, or tracking permissions are requested.
 
 ## 5. Observed Library Stack & Architecture Footprint
 

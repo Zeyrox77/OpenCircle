@@ -217,7 +217,6 @@ class DashboardViewModel @Inject constructor(
     init {
         viewModelScope.launch {
             signedInUserId.value = preferencesRepository.getSignedInUserId()
-            syncCoordinator.syncIfStale()
         }
     }
 
@@ -226,7 +225,7 @@ class DashboardViewModel @Inject constructor(
     }
 
     fun refresh() {
-        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = true) }
+        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = true, forceFullRefresh = true) }
     }
 
     fun setShareOwnLocation(context: android.content.Context, enabled: Boolean) {
@@ -608,7 +607,7 @@ fun DashboardScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                    if (!readiness.hasBackgroundLocation) {
                                         AssistChip(
                                             onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
                                             label = { Text("Allow all the time") },
@@ -796,7 +795,7 @@ fun DashboardScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.9 Location Sync Report")
+                appendLine("OpenCircle v0.2.0 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -875,7 +874,7 @@ fun DashboardScreen(
                         "To keep sharing your location reliably when OpenCircle is closed or the screen is off:",
                         style = MaterialTheme.typography.bodySmall
                     )
-                    if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (!readiness.hasBackgroundLocation) {
                         Button(
                             onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
                             modifier = Modifier.fillMaxWidth()

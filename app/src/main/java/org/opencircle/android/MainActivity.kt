@@ -75,7 +75,7 @@ private object Routes {
     const val LOGIN_WEB = "login/web"
     const val DASHBOARD = "dashboard"
     const val MAP = "map"
-    const val MAP_FOCUS = "map?memberId={memberId}"
+    const val MAP_FOCUS = "map?memberId={memberId}&lat={lat}&lon={lon}"
     const val MEMBERS = "members"
     const val MEMBER_DETAIL = "member/{memberId}"
     const val HISTORY = "history?memberId={memberId}"
@@ -279,7 +279,7 @@ private fun OpenCircleRootNav(
                 if (isMapVisible && latestPrefs.smartRealTimeWakeEnabled) {
                     syncCoordinator.wakeActiveCircleIfDue(minCooldownMs = 90_000L)
                 }
-                syncCoordinator.syncAll(postSystemNotifications = true)
+                syncCoordinator.syncActiveCircleFast(postSystemNotifications = true)
             }
         }
     }
@@ -335,21 +335,37 @@ private fun OpenCircleRootNav(
             }
             composable(
                 route = Routes.MAP_FOCUS,
-                arguments = listOf(navArgument("memberId") {
-                    type = NavType.StringType
-                    nullable = true
-                    defaultValue = null
-                })
+                arguments = listOf(
+                    navArgument("memberId") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                    navArgument("lat") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    },
+                    navArgument("lon") {
+                        type = NavType.StringType
+                        nullable = true
+                        defaultValue = null
+                    }
+                )
             ) { entry ->
                 MapScreen(
                     focusMemberId = entry.arguments?.getString("memberId"),
-                    onOpenMemberDetail = { id -> navController.navigate("member/$id") }
+                    focusLat = entry.arguments?.getString("lat")?.toDoubleOrNull(),
+                    focusLon = entry.arguments?.getString("lon")?.toDoubleOrNull(),
+                    onOpenMemberDetail = { id -> navController.navigate("member/$id") },
+                    onOpenHistory = { id -> navController.navigate("history?memberId=$id") }
                 )
             }
             composable(Routes.MAP) {
                 MapScreen(
                     focusMemberId = null,
-                    onOpenMemberDetail = { id -> navController.navigate("member/$id") }
+                    onOpenMemberDetail = { id -> navController.navigate("member/$id") },
+                    onOpenHistory = { id -> navController.navigate("history?memberId=$id") }
                 )
             }
             composable(Routes.MEMBERS) {
@@ -381,7 +397,11 @@ private fun OpenCircleRootNav(
                 )
             }
             composable(Routes.PLACES) {
-                PlacesScreen()
+                PlacesScreen(
+                    onOpenPlaceOnMap = { lat, lon ->
+                        navController.navigate("map?lat=$lat&lon=$lon")
+                    }
+                )
             }
             composable(Routes.CIRCLES) {
                 CirclesScreen(

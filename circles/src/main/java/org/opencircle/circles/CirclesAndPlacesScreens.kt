@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Place
@@ -64,9 +65,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.opencircle.core.geo.GeoMath
@@ -114,14 +117,16 @@ class CirclesViewModel @Inject constructor(
             placeCounts = places.groupingBy { it.circleId }.eachCount(),
             syncStatus = sync
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CirclesUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CirclesUiState())
 
     fun selectCircle(circleId: String) {
         viewModelScope.launch { preferencesRepository.setActiveCircleId(circleId) }
     }
 
     fun syncNow() {
-        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = false) }
+        viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = false, forceFullRefresh = true) }
     }
 }
 
@@ -289,7 +294,9 @@ class PlacesViewModel @Inject constructor(
             places = places.filter { it.circleId == cid }.map { it.toDomain() },
             members = members.filter { it.circleId == cid }.map { it.toDomain() }
         )
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PlacesUiState())
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), PlacesUiState())
 
     fun addLocalPlace(
         name: String,
@@ -318,6 +325,31 @@ class PlacesViewModel @Inject constructor(
         }
     }
 
+    fun updateLocalPlace(
+        existing: Place,
+        name: String,
+        latitude: Double,
+        longitude: Double,
+        radiusMeters: Double,
+        notifyArrival: Boolean,
+        notifyDeparture: Boolean
+    ) {
+        if (!existing.isLocalOnly) return
+        viewModelScope.launch {
+            placeDao.upsert(
+                existing.copy(
+                    name = name.trim(),
+                    latitude = latitude,
+                    longitude = longitude,
+                    radiusMeters = radiusMeters,
+                    address = GeoMath.formatCoordinates(latitude, longitude),
+                    notifyOnArrival = notifyArrival,
+                    notifyOnDeparture = notifyDeparture
+                ).toEntity()
+            )
+        }
+    }
+
     fun deleteLocalPlace(placeId: String) {
         viewModelScope.launch { placeDao.deleteLocalPlace(placeId) }
     }
@@ -325,10 +357,12 @@ class PlacesViewModel @Inject constructor(
 
 @Composable
 fun PlacesScreen(
+    onOpenPlaceOnMap: (Double, Double) -> Unit = { _, _ -> },
     viewModel: PlacesViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     var showCreateDialog by remember { mutableStateOf(false) }
+    var editingPlace by remember { mutableStateOf<Place?>(null) }
 
     Scaffold(
         floatingActionButton = {
@@ -389,6 +423,7 @@ fun PlacesScreen(
                     GeoMath.isInsideGeofence(loc.latitude, loc.longitude, place)
                 }
                 Card(
+                    onClick = { onOpenPlaceOnMap(place.latitude, place.longitude) },
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -426,6 +461,9 @@ fun PlacesScreen(
                             )
                         }
                         if (place.isLocalOnly) {
+                            IconButton(onClick = { editingPlace = place }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "Edit local place")
+                            }
                             IconButton(onClick = { viewModel.deleteLocalPlace(place.id) }) {
                                 Icon(Icons.Outlined.Delete, contentDescription = "Delete local place")
                             }
@@ -441,12 +479,36 @@ fun PlacesScreen(
         val defaultLat = fallbackLoc?.latitude ?: 48.1351
         val defaultLon = fallbackLoc?.longitude ?: 11.5820
         CreateLocalPlaceDialog(
+            title = "New Local Place",
+            confirmLabel = "Create",
+            initialName = "",
             defaultLat = defaultLat,
             defaultLon = defaultLon,
+            initialRadius = 150f,
+            initialNotifyArrival = true,
+            initialNotifyDeparture = true,
             onDismiss = { showCreateDialog = false },
-            onCreate = { name, lat, lon, radius, arr, dep ->
+            onSubmit = { name, lat, lon, radius, arr, dep ->
                 viewModel.addLocalPlace(name, lat, lon, radius, arr, dep)
                 showCreateDialog = false
+            }
+        )
+    }
+
+    editingPlace?.let { existing ->
+        CreateLocalPlaceDialog(
+            title = "Edit Local Place",
+            confirmLabel = "Save",
+            initialName = existing.name,
+            defaultLat = existing.latitude,
+            defaultLon = existing.longitude,
+            initialRadius = existing.radiusMeters.toFloat(),
+            initialNotifyArrival = existing.notifyOnArrival,
+            initialNotifyDeparture = existing.notifyOnDeparture,
+            onDismiss = { editingPlace = null },
+            onSubmit = { name, lat, lon, radius, arr, dep ->
+                viewModel.updateLocalPlace(existing, name, lat, lon, radius, arr, dep)
+                editingPlace = null
             }
         )
     }
@@ -454,17 +516,23 @@ fun PlacesScreen(
 
 @Composable
 private fun CreateLocalPlaceDialog(
+    title: String,
+    confirmLabel: String,
+    initialName: String,
     defaultLat: Double,
     defaultLon: Double,
+    initialRadius: Float,
+    initialNotifyArrival: Boolean,
+    initialNotifyDeparture: Boolean,
     onDismiss: () -> Unit,
-    onCreate: (String, Double, Double, Double, Boolean, Boolean) -> Unit
+    onSubmit: (String, Double, Double, Double, Boolean, Boolean) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
+    var name by remember { mutableStateOf(initialName) }
     var latText by remember { mutableStateOf(defaultLat.toString()) }
     var lonText by remember { mutableStateOf(defaultLon.toString()) }
-    var radius by remember { mutableFloatStateOf(150f) }
-    var notifyArrival by remember { mutableStateOf(true) }
-    var notifyDeparture by remember { mutableStateOf(true) }
+    var radius by remember { mutableFloatStateOf(initialRadius.coerceIn(50f, 2000f)) }
+    var notifyArrival by remember { mutableStateOf(initialNotifyArrival) }
+    var notifyDeparture by remember { mutableStateOf(initialNotifyDeparture) }
 
     val parsedLat = latText.trim().replace(',', '.').toDoubleOrNull()
     val parsedLon = lonText.trim().replace(',', '.').toDoubleOrNull()
@@ -482,7 +550,7 @@ private fun CreateLocalPlaceDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("New Local Place") },
+        title = { Text(title) },
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
@@ -536,7 +604,7 @@ private fun CreateLocalPlaceDialog(
                 onClick = {
                     val lat = parsedLat ?: return@Button
                     val lon = parsedLon ?: return@Button
-                    onCreate(
+                    onSubmit(
                         name,
                         lat,
                         lon,
@@ -546,7 +614,7 @@ private fun CreateLocalPlaceDialog(
                     )
                 }
             ) {
-                Text("Create")
+                Text(confirmLabel)
             }
         },
         dismissButton = {

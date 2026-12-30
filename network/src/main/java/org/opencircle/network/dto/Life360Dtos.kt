@@ -113,18 +113,6 @@ data class LocationRequestResponseDto(
 )
 
 @Serializable
-data class LocationPutResponseDto(
-    val places: List<LocationPutPlaceDto> = emptyList()
-)
-
-@Serializable
-data class LocationPutPlaceDto(
-    val id: String? = null,
-    val name: String? = null,
-    val circleId: String? = null
-)
-
-@Serializable
 data class MemberHistoryResponseDto(
     val locations: List<MemberHistoryLocationDto> = emptyList()
 )

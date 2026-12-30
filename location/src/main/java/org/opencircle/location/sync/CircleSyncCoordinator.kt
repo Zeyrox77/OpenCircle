@@ -90,10 +90,14 @@ class CircleSyncCoordinator @Inject constructor(
     val motionMode: StateFlow<MotionMode> = _motionMode.asStateFlow()
 
     private val lastWakeByCircle = ConcurrentHashMap<String, Long>()
+    private val lastPlacesSyncByCircle = ConcurrentHashMap<String, Long>()
     private val consecutiveRateLimits = AtomicInteger(0)
 
     @Volatile
     private var lastSuccessfulSyncMillis: Long = 0L
+
+    @Volatile
+    private var lastFullSyncMillis: Long = 0L
 
     fun updateMotionMode(mode: MotionMode) {
         _motionMode.value = mode
@@ -152,7 +156,100 @@ class CircleSyncCoordinator @Inject constructor(
         return syncAll(postSystemNotifications = false)
     }
 
-    suspend fun syncAll(postSystemNotifications: Boolean = true): SyncStatus = mutex.withLock {
+    /**
+     * Fast single-request sync for foreground polling ticks: fetches only the active circle's
+     * members (1 HTTP round-trip instead of 1 + 2N) and evaluates alerts against cached Places.
+     * Automatically upgrades to a full sync every 5 minutes (or when no cache exists yet).
+     */
+    suspend fun syncActiveCircleFast(postSystemNotifications: Boolean = true): SyncStatus {
+        val now = System.currentTimeMillis()
+        val prefs = preferencesRepository.current()
+        if (prefs.providerMode == ProviderMode.DEMO) {
+            return syncAll(postSystemNotifications = postSystemNotifications, forceFullRefresh = false)
+        }
+        val cachedCircles = circleDao.getAll()
+        val activeCircle = cachedCircles.firstOrNull { it.id == prefs.activeCircleId } ?: cachedCircles.firstOrNull()
+        if (activeCircle == null || lastFullSyncMillis == 0L || (now - lastFullSyncMillis) >= FULL_SYNC_TTL_MS) {
+            return syncAll(postSystemNotifications = postSystemNotifications, forceFullRefresh = false)
+        }
+
+        return mutex.withLock {
+            _syncStatus.value = SyncStatus.Syncing
+            val provider = providerRouter.resolveActiveProvider()
+            if (provider.isSimulated) {
+                return@withLock SyncStatus.Idle
+            }
+            val circleId = activeCircle.id
+            val previousMembers = memberDao.getByCircle(circleId)
+                .map { it.toDomain() }
+                .associateBy { it.id }
+            val cachedPlaces = placeDao.getByCircle(circleId).map { it.toDomain() }
+
+            when (val membersRes = provider.getMembers(circleId)) {
+                is AppResult.Error -> {
+                    if (membersRes.error.code == "HTTP_429") consecutiveRateLimits.incrementAndGet()
+                    val failed = SyncStatus.Failed(
+                        message = membersRes.error.userMessage,
+                        code = membersRes.error.code,
+                        attemptedAtMillis = now
+                    )
+                    _syncStatus.value = failed
+                    failed
+                }
+                is AppResult.Success -> {
+                    val members = membersRes.data
+                    database.withTransaction {
+                        if (members.isEmpty()) {
+                            memberDao.deleteByCircle(circleId)
+                        } else {
+                            memberDao.deleteStaleInCircle(circleId, members.map { it.id })
+                            memberDao.upsertAll(members.map { it.toEntity() })
+                        }
+                    }
+
+                    for (member in members) {
+                        recordHistoryIfChanged(member, now)
+                        evaluateMemberAlerts(previousMembers[member.id], member, prefs.alertSettings, postSystemNotifications)
+                    }
+
+                    if (prefs.alertSettings.placeAlertsEnabled) {
+                        val transitions = geofenceEngine.evaluateTransitions(previousMembers, members, cachedPlaces)
+                        for (ev in transitions) {
+                            val action = if (ev.transition == GeofenceTransition.ENTERED) "arrived at" else "left"
+                            alertDispatcher.dispatch(
+                                AppNotification(
+                                    title = if (ev.transition == GeofenceTransition.ENTERED) "Arrived: ${ev.place.name}" else "Left: ${ev.place.name}",
+                                    message = "${ev.memberName} $action ${ev.place.name}",
+                                    category = if (ev.transition == GeofenceTransition.ENTERED) NotificationCategory.PLACE_ARRIVAL else NotificationCategory.PLACE_DEPARTURE,
+                                    memberId = ev.memberId,
+                                    circleId = ev.circleId,
+                                    timestampMillis = now
+                                ),
+                                postSystemNotification = postSystemNotifications
+                            )
+                        }
+                    }
+
+                    consecutiveRateLimits.set(0)
+                    lastSuccessfulSyncMillis = now
+                    updateWidgetState(activeCircle.name, members.size, now)
+
+                    val success = SyncStatus.Success(
+                        syncedAtMillis = now,
+                        isSimulated = false,
+                        memberCount = members.size
+                    )
+                    _syncStatus.value = success
+                    success
+                }
+            }
+        }
+    }
+
+    suspend fun syncAll(
+        postSystemNotifications: Boolean = true,
+        forceFullRefresh: Boolean = false
+    ): SyncStatus = mutex.withLock {
         _syncStatus.value = SyncStatus.Syncing
         val now = System.currentTimeMillis()
         val prefs = preferencesRepository.current()
@@ -227,16 +324,25 @@ class CircleSyncCoordinator @Inject constructor(
                 .map { it.toDomain() }
                 .associateBy { it.id }
 
+            val existingPlaces = placeDao.getByCircle(circle.id)
+            val lastPlacesFetch = lastPlacesSyncByCircle[circle.id] ?: 0L
+            val placesAreFresh = !forceFullRefresh &&
+                existingPlaces.any { !it.isLocalOnly } &&
+                lastPlacesFetch > 0L &&
+                (now - lastPlacesFetch) < PLACES_SYNC_TTL_MS
+
             val fetchedPlaces = when {
                 prefs.providerMode == ProviderMode.DEMO -> {
-                    if (placeDao.getByCircle(circle.id).none { !it.isLocalOnly }) {
+                    if (existingPlaces.none { !it.isLocalOnly }) {
                         (provider.getPlaces(circle.id) as? AppResult.Success)?.data
                     } else null
                 }
+                placesAreFresh -> null
                 else -> (provider.getPlaces(circle.id) as? AppResult.Success)?.data
             }
 
             if (fetchedPlaces != null) {
+                lastPlacesSyncByCircle[circle.id] = now
                 database.withTransaction {
                     if (prefs.providerMode != ProviderMode.DEMO) {
                         placeDao.deleteSyncedByCircle(circle.id)
@@ -314,6 +420,7 @@ class CircleSyncCoordinator @Inject constructor(
 
         consecutiveRateLimits.set(0)
         lastSuccessfulSyncMillis = now
+        lastFullSyncMillis = now
         val activeCircleName = circles.firstOrNull { it.id == activeCircleId }?.name ?: "OpenCircle"
         updateWidgetState(activeCircleName, activeCircleMemberCount, now)
 
@@ -648,6 +755,8 @@ class CircleSyncCoordinator @Inject constructor(
         const val KEY_WIDGET_CIRCLE_NAME = "circle_name"
         const val KEY_WIDGET_MEMBER_COUNT = "member_count"
         const val KEY_WIDGET_UPDATED_MILLIS = "updated_millis"
+        private const val PLACES_SYNC_TTL_MS = 5 * 60_000L
+        private const val FULL_SYNC_TTL_MS = 5 * 60_000L
     }
 }
 

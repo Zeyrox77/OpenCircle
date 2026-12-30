@@ -142,9 +142,21 @@ class Life360RestProvider(
     }
 
     override suspend fun getPlaces(circleId: String): AppResult<List<Place>> = withAuth { auth ->
-        when (val res = executeCall { apiService.getCirclePlaces(auth, circleId) }) {
-            is AppResult.Error -> res
-            is AppResult.Success -> AppResult.Success(res.data.places.mapNotNull { it.toDomain(circleId) })
+        val primary = executeCall { apiService.getCirclePlaces(auth, circleId) }
+        val shouldTryAllPlaces = when (primary) {
+            is AppResult.Success -> primary.data.places.isEmpty()
+            is AppResult.Error -> primary.error is AppError.ServerError &&
+                (primary.error as AppError.ServerError).statusCode in setOf(404, 410)
+        }
+        val resolved = if (shouldTryAllPlaces) {
+            val fallback = executeCall { apiService.getCircleAllPlaces(auth, circleId) }
+            if (fallback is AppResult.Success) fallback else primary
+        } else {
+            primary
+        }
+        when (resolved) {
+            is AppResult.Error -> resolved
+            is AppResult.Success -> AppResult.Success(resolved.data.places.mapNotNull { it.toDomain(circleId) })
         }
     }
 
@@ -680,7 +692,7 @@ class Life360RestProvider(
     }
 
     companion object {
-        private const val APP_VERSION = "0.1.9"
+        private const val APP_VERSION = "0.2.0"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val JSON_EXACT_MEDIA_TYPE = "application/json".toMediaType()
         private val ISO_UTC_MILLIS: DateTimeFormatter =

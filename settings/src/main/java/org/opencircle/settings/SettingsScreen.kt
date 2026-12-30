@@ -216,7 +216,7 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
-    fun syncNow() { viewModelScope.launch { syncCoordinator.syncAll(false) } }
+    fun syncNow() { viewModelScope.launch { syncCoordinator.syncAll(postSystemNotifications = false, forceFullRefresh = true) } }
 
     private suspend fun clearLocalCacheSuspend() {
         historyDao.clearAll()
@@ -471,7 +471,7 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            if (!readiness.hasBackgroundLocation) {
                                 AssistChip(
                                     onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
                                     label = { Text("Allow all the time") },
@@ -733,7 +733,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Text(
-                    "OpenCircle v0.1.9 • GPL-3.0 Open Source",
+                    "OpenCircle v0.2.0 • GPL-3.0 Open Source",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -765,7 +765,7 @@ fun SettingsScreen(
         val diag = upload?.diagnostics
         if (upload != null && diag != null) {
             val reportText = buildString {
-                appendLine("OpenCircle v0.1.9 Location Sync Report")
+                appendLine("OpenCircle v0.2.0 Location Sync Report")
                 appendLine("Local fix: ${GeoMath.formatCoordinates(upload.latitude, upload.longitude)} (${formatProviderTag(upload.provider, upload.isMock)}, ±${upload.accuracyMeters.toInt()}m)")
                 appendLine("Device reg: ${diag.deviceRegistrationSummary.ifBlank { "n/a" }}")
                 appendLine("PUT v4/locations: ${diag.v4StatusSummary.ifBlank { "n/a" }}")
@@ -889,7 +889,7 @@ fun SettingsScreen(
                         "To keep sharing your location reliably when OpenCircle is closed or the screen is off:",
                         style = MaterialTheme.typography.bodySmall
                     )
-                    if (!readiness.hasBackgroundLocation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    if (!readiness.hasBackgroundLocation) {
                         Button(
                             onClick = { backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION) },
                             modifier = Modifier.fillMaxWidth()
