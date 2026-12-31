@@ -82,10 +82,11 @@ jobs:
 
           ### Highlights
           - **In-App Sign-In**: Embedded official \`life360.com\` WebView login that captures your own session token, wipes WebView cookies/storage, and encrypts the token in Android Keystore (\`AES/GCM/NoPadding\`).
-          - **Two-Way Live Location Sharing & Adaptive Battery Saver**: Opt-in foreground service (\`LocationSharingService\`) with GPS/Mock priority, hardware motion wake (\`TYPE_SIGNIFICANT_MOTION\`, optional \`TYPE_STEP_DETECTOR\`), Wi-Fi wake, multi-step \`PUT /v4/locations\` + GPI2 CloudEvents ingest, background alerts, and copyable diagnostics.
-          - **Interactive History Timeline & Real OSM Route Previews**: Day-grouped Stays & Trips with best-effort server history sync, cached reverse geocoding, real OpenStreetMap tile-mosaic route previews in the timeline, and smooth single-finger interactive route maps on tap.
+          - **Fast Live Sync & Two-Way Location Sharing**: Fast 1-request foreground circle sync with smart TTL caching, opt-in foreground service (\`LocationSharingService\`) with GPS/Mock priority, hardware motion wake (\`TYPE_SIGNIFICANT_MOTION\`, optional \`TYPE_STEP_DETECTOR\`), Wi-Fi wake, multi-step \`PUT /v4/locations\` + GPI2 CloudEvents ingest, background alerts, and copyable diagnostics.
+          - **Interactive History Timeline, GPX/JSON Export & OSM Route Previews**: Day-grouped Stays & Trips with best-effort server history sync, cached reverse geocoding, real OpenStreetMap tile-mosaic route previews, smooth single-finger interactive route maps, **Save Stay as Local Place**, and **GPX / JSON** export.
+          - **Places & Map Enhancements**: Live status rings & corner badges (\`Driving\`, \`Charging\`, \`Low Battery\`), 1-tap History jump from map peek cards, tap-to-map & edit Local Places, and keyless OpenStreetMap, Dark, Humanitarian, and OpenTopoMap tiles.
           - **GitHub Release Auto-Updater**: Automatically checks GitHub Releases (toggleable), downloads APKs with live progress, verifies SHA-256 checksums, and installs via scoped \`FileProvider\`.
-          - **Keyless OpenStreetMap Maps**: Clean pinch-to-zoom OpenStreetMap, Dark, Humanitarian, and OpenTopoMap tiles with geofence overlays, segmented Driving/Walk trails, and real profile avatars.
+          - **Leaner & Faster Release**: Debloated dependencies, English-only resources, and R8 minification/shrinking bring the signed release APK down to ~4.1 MB.
           - **Build Type**: ${SIGN_NOTE}
 
           ### Requirements & Installation
@@ -107,9 +108,35 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           APK_NAME="OpenCircle-${TAG}.apk"
-          gh release create "${TAG}" \
-            "dist/${APK_NAME}" \
-            "dist/${APK_NAME}.sha256" \
-            --title "OpenCircle ${TAG}" \
-            --notes-file dist/release_notes.md \
-            --latest
+          for attempt in 1 2 3; do
+            echo "Publishing GitHub release ${TAG} (attempt ${attempt}/3)..."
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              if gh release edit "${TAG}" \
+                --title "OpenCircle ${TAG}" \
+                --notes-file dist/release_notes.md \
+                --latest && \
+                gh release upload "${TAG}" \
+                  "dist/${APK_NAME}" \
+                  "dist/${APK_NAME}.sha256" \
+                  --clobber; then
+                echo "Updated existing GitHub release ${TAG}."
+                exit 0
+              fi
+            else
+              if gh release create "${TAG}" \
+                "dist/${APK_NAME}" \
+                "dist/${APK_NAME}.sha256" \
+                --title "OpenCircle ${TAG}" \
+                --notes-file dist/release_notes.md \
+                --latest; then
+                echo "Created GitHub release ${TAG}."
+                exit 0
+              fi
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              echo "Attempt ${attempt} failed; retrying in 10s..."
+              sleep 10
+            fi
+          done
+          echo "Failed to publish GitHub release ${TAG} after 3 attempts."
+          exit 1
